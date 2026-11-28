@@ -1,125 +1,41 @@
-// Инструменты для работы с файлами.
+import { sandbox } from "../sandbox/index.ts";
+import { requireApproval } from "../security.ts";
+import { safePath, type Tool } from "./types.ts";
 
-import { readdir, mkdir } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { safePath, shorten, type Tool } from "./types.ts";
-
-// ---------- Прочитать файл ----------
 export const readFileTool: Tool = {
   name: "read_file",
-  description: "Прочитать файл. Каждая строка будет с номером.",
-  parameters: {
-    type: "object",
-    properties: {
-      path: {
-        type: "string",
-        description: "Путь к файлу внутри рабочей папки",
-      },
-    },
-    required: ["path"],
-  },
-
-  run: async ({ path }) => {
-    const text = await Bun.file(safePath(path)).text();
-    return shorten(text);
-  },
+  description: "Прочитать файл внутри рабочей папки песочницы. Строки с номерами.",
+  parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+  run: async ({ path }) => sandbox.execute("read_file", { path: safePath(path) }),
 };
 
-// ---------- Записать файл ----------
 export const writeFileTool: Tool = {
   name: "write_file",
-  description: "Создать новый файл или полностью заменить содержимое старого.",
-  parameters: {
-    type: "object",
-    properties: {
-      path: { type: "string", description: "Путь к файлу" },
-      content: { type: "string", description: "Что записать в файл" },
-    },
-    required: ["path", "content"],
-  },
-
+  description: "Создать или перезаписать файл в песочнице. Требует подтверждения пользователя.",
+  parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] },
   run: async ({ path, content }) => {
-    const fullPath = safePath(path);
-    await mkdir(dirname(fullPath), { recursive: true }); // создаём папки, если их нет
-    await Bun.write(fullPath, content);
-    return "Файл записан: " + path;
+    const args = { path: safePath(path), content };
+    if (typeof content !== "string") throw new Error("content должен быть строкой");
+    await requireApproval("Запись файла", args);
+    return sandbox.execute("write_file", args);
   },
 };
 
-// ---------- Исправить кусок файла ----------
 export const editFileTool: Tool = {
   name: "edit_file",
-  description:
-    "Заменить в файле один кусок текста на другой. Старый кусок должен встречаться в файле ровно один раз.",
-  parameters: {
-    type: "object",
-    properties: {
-      path: { type: "string", description: "Путь к файлу" },
-      old_text: { type: "string", description: "Какой текст заменить" },
-      new_text: { type: "string", description: "На что заменить" },
-    },
-    required: ["path", "old_text", "new_text"],
-  },
-
+  description: "Заменить единственное вхождение текста в файле песочницы. Требует подтверждения пользователя.",
+  parameters: { type: "object", properties: { path: { type: "string" }, old_text: { type: "string" }, new_text: { type: "string" } }, required: ["path", "old_text", "new_text"] },
   run: async ({ path, old_text, new_text }) => {
-    const fullPath = safePath(path);
-    const text = await Bun.file(fullPath).text();
-
-    // Считаем, сколько раз старый текст встречается в файле
-    const count = text.split(old_text).length - 1;
-    if (count === 0) throw new Error("Такой текст в файле не найден");
-    if (count > 1)
-      throw new Error("Текст встречается " + count + " раз, нужно уточнить");
-
-    await Bun.write(
-      fullPath,
-      text.replace(old_text, () => new_text),
-    );
-    return "Файл изменён: " + path;
+    const args = { path: safePath(path), old_text, new_text };
+    if (typeof old_text !== "string" || !old_text || typeof new_text !== "string") throw new Error("Некорректный текст замены");
+    await requireApproval("Изменение файла", args);
+    return sandbox.execute("edit_file", args);
   },
 };
-
-// ---------- Показать дерево папок ----------
-const SKIP = ["node_modules", ".git"]; // эти папки не показываем — там тысячи файлов
 
 export const listDirTool: Tool = {
   name: "list_dir",
-  description: "Показать файлы и папки в виде дерева.",
-  parameters: {
-    type: "object",
-    properties: {
-      path: {
-        type: "string",
-        description: "Какую папку показать (по умолчанию — рабочую)",
-      },
-    },
-  },
-
-  run: async ({ path = "." }) => {
-    const lines: string[] = [];
-
-    // Функция заходит в папку, записывает её содержимое и заходит во вложенные папки
-    const showFolder = async (
-      folder: string,
-      indent: string,
-      depth: number,
-    ) => {
-      const items = await readdir(folder, { withFileTypes: true });
-
-      for (const item of items) {
-        if (SKIP.includes(item.name)) continue;
-
-        if (item.isDirectory()) {
-          lines.push(indent + item.name + "/");
-          if (depth < 3)
-            await showFolder(join(folder, item.name), indent + "  ", depth + 1);
-        } else {
-          lines.push(indent + item.name);
-        }
-      }
-    };
-
-    await showFolder(safePath(path), "", 1);
-    return shorten(lines.join("\n") || "(папка пустая)");
-  },
+  description: "Показать дерево рабочей папки песочницы. Символические ссылки не обходятся.",
+  parameters: { type: "object", properties: { path: { type: "string" } } },
+  run: async ({ path = "." }) => sandbox.execute("list_dir", { path: safePath(path) }),
 };

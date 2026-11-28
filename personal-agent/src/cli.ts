@@ -9,12 +9,29 @@ import { join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { findSkills } from "./tools/skills.ts";
 import { connectAllMcp, stopAllMcp } from "./tools/mcp.ts";
+import { sandbox } from "./sandbox/index.ts";
+import { SandboxFatalError, setApprovalHandler } from "./security.ts";
+
+// Ключи провайдера и административные секреты принадлежат только шлюзу.
+if (process.env.GIGACHAT_CREDENTIALS || process.env.LITELLM_MASTER_KEY || process.env.POSTGRES_PASSWORD) {
+  console.error("Перенесите GIGACHAT_CREDENTIALS, LITELLM_MASTER_KEY и POSTGRES_PASSWORD в gateway.env.");
+  process.exit(1);
+}
+
+try {
+  await sandbox.assertReady();
+} catch (error) {
+  console.error((error as Error).message);
+  process.exit(1);
+}
 
 // Цвета в терминале
-const gray = (text: string) => "\x1b[90m" + text + "\x1b[0m";
-const cyan = (text: string) => "\x1b[96m" + text + "\x1b[0m";
-const red = (text: string) => "\x1b[91m" + text + "\x1b[0m";
-const orange = (text: string) => "\x1b[38;5;208m" + text + "\x1b[0m";
+const terminalText = (text: string) => text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
+  (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
+const gray = (text: string) => "\x1b[90m" + terminalText(text) + "\x1b[0m";
+const cyan = (text: string) => "\x1b[96m" + terminalText(text) + "\x1b[0m";
+const red = (text: string) => "\x1b[91m" + terminalText(text) + "\x1b[0m";
+const orange = (text: string) => "\x1b[38;5;208m" + terminalText(text) + "\x1b[0m";
 
 const agentsPath = join(process.cwd(), "AGENTS.md");
 const agentsText = existsSync(agentsPath)
@@ -25,11 +42,20 @@ const skillsText = skills
   .map((s) => "- " + s.name + ": " + s.description)
   .join("\n");
 const mcpMessages: string[] = [];
-const mcpTools = await connectAllMcp((text) => mcpMessages.push(text));
+let mcpTools;
+try {
+  mcpTools = await connectAllMcp((text) => mcpMessages.push(text));
+} catch (error) {
+  console.error((error as Error).message);
+  process.exit(1);
+}
 
 // Инструкция для модели — кто она и как себя вести
 const systemPrompt = `Ты — персональный ассистент-агент.
 Ты работаешь в папке ${config.workspace}, терминал: ${shellName}.
+Команды и файлы доступны только в одноразовой песочнице без сети в отдельной ВМ.
+Вызовы внешних API, запуск программ на хосте и обход шлюза запрещены.
+Shell-команды и изменения файлов требуют подтверждения человека в CLI.
 Используй инструменты, чтобы читать и менять файлы и выполнять команды.
 Прежде чем менять файл, прочитай его. Отвечай кратко, на языке пользователя.
 ${agentsText ? "Инструкции проекта из AGENTS.md:\n" + agentsText : ""}
@@ -53,6 +79,7 @@ const banner = [
                                                                                                                         `,
   "модель: " + config.model,
   "папка: " + config.workspace,
+  "песочница: отдельная ВМ agent-sandbox · сеть отключена · UID 10001",
   "/skills — навыки · /reset — заново · /exit — выйти",
 ];
 
@@ -83,9 +110,23 @@ console.log("");
 
 // Читаем то, что вы печатаете, строчка за строчкой
 const input = createInterface({ input: process.stdin });
+const lines = input[Symbol.asyncIterator]();
+setApprovalHandler(async ({ action, details }) => {
+  // Пайп, CI и ответ модели не могут одобрять опасные действия.
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return false;
+  const preview = details.replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
+    (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
+  console.log(orange("Подтверждение: " + action) + "\n" + preview);
+  process.stdout.write("Введите «да» для этого действия, любой другой ответ — отказ › ");
+  const next = await lines.next();
+  return !next.done && next.value.trim().toLowerCase() === "да";
+});
 process.stdout.write("вы › ");
 
-for await (const line of input) {
+while (true) {
+  const next = await lines.next();
+  if (next.done) break;
+  const line = next.value;
   const text = line.trim();
 
   if (text === "/skills") {
@@ -104,9 +145,13 @@ for await (const line of input) {
   } else if (text !== "") {
     try {
       const answer = await agent.ask(text);
-      console.log("\n" + cyan("агент › ") + answer + "\n");
+      console.log("\n" + cyan("агент › ") + terminalText(answer) + "\n");
     } catch (error) {
       console.log(red("Ошибка: " + (error as Error).message) + "\n");
+      if (error instanceof SandboxFatalError) {
+        process.exitCode = 1;
+        break;
+      }
     }
   }
 

@@ -1,0 +1,54 @@
+name: llm-gateway
+services:
+  db:
+    image: postgres:16-alpine
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-15432}:5432"
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in gateway.env}
+    volumes:
+      - spend-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "litellm", "-d", "litellm"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  gateway:
+    image: ${LITELLM_IMAGE:-ghcr.io/berriai/litellm:main-stable@sha256:ce00096d012719d58c52cecfa373f7c6256dd1b0ff08f6fa607e10e9628f1f46}
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${GATEWAY_BIND:-127.0.0.1}:${GATEWAY_PORT:-4000}:4000"
+    command: ["--config", "/app/gateway.yaml", "--port", "4000"]
+    volumes:
+      - type: bind
+        source: ${GATEWAY_CONFIG:-./litellm_config.yaml}
+        target: /app/gateway.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${GIGACHAT_CA_FILE:-./gigachat-ca.crt}
+        target: /app/gigachat-ca.crt
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      GIGACHAT_CA_FILE: /app/gigachat-ca.crt
+      DATABASE_URL: postgresql://litellm:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@db:5432/litellm
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?Set LITELLM_MASTER_KEY in gateway.env}
+      GIGACHAT_CREDENTIALS: ${GIGACHAT_CREDENTIALS:?Set GIGACHAT_CREDENTIALS in gateway.env}
+      GIGACHAT_API_BASE: ${GIGACHAT_API_BASE:-https://api.giga.chat/v1}
+      GIGACHAT_SCOPE: GIGACHAT_API_PERS
+      MAIN_MODEL: ${MAIN_MODEL:-gigachat/GigaChat-3-Ultra}
+      BACKUP_MODEL: ${BACKUP_MODEL:-gigachat/GigaChat-2-Max}
+      CHEAP_MODEL: ${CHEAP_MODEL:-gigachat/GigaChat-2}
+      GATEWAY_BUDGET_USD: ${GATEWAY_BUDGET_USD:-1}
+      GATEWAY_BUDGET_PERIOD: ${GATEWAY_BUDGET_PERIOD:-30d}
+
+volumes:
+  spend-data:

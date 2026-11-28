@@ -8,6 +8,8 @@ import { askModel, type Message } from "./llm.ts";
 import { type Tool } from "./tools/types.ts";
 import { config } from "./config.ts";
 import { compactHistory } from "./compact.ts";
+import { sandbox } from "./sandbox/index.ts";
+import { SandboxFatalError } from "./security.ts";
 
 const limitMessage = (tokensUsed: number) =>
   "Лимит токенов на этот чат исчерпан (" + tokensUsed + "). Напишите /reset.";
@@ -37,6 +39,7 @@ const runTool = async (
     const args = JSON.parse(argsText || "{}"); // модель присылает аргументы строкой JSON
     return await tool.run(args);
   } catch (error) {
+    if (error instanceof SandboxFatalError) throw error;
     return "Ошибка: " + (error as Error).message;
   }
 };
@@ -47,11 +50,23 @@ export const createAgent = (
   tools: Tool[],
   systemPrompt: string,
   log = (text: string) => {},
+  ensureExecutionReady: () => Promise<unknown> = () => sandbox.assertReady(),
 ) => {
   let history: Message[] = [];
   let tokensUsed = 0;
+  let stopped: SandboxFatalError | undefined;
+
+  const verifySandbox = async () => {
+    if (stopped) throw stopped;
+    try { await ensureExecutionReady(); }
+    catch (error) {
+      if (error instanceof SandboxFatalError) stopped = error;
+      throw error;
+    }
+  };
 
   const compact = async () => {
+    await verifySandbox();
     const before = history.length;
     history = await compactHistory(history);
     log("история сжата: " + before + " → " + history.length);
@@ -63,6 +78,7 @@ export const createAgent = (
   };
 
   const ask = async (question: string): Promise<string> => {
+    await verifySandbox();
     if (tokensUsed > config.maxTokensUsed) {
       return limitMessage(tokensUsed);
     }
@@ -70,6 +86,7 @@ export const createAgent = (
     history.push({ role: "user", content: question });
 
     for (let step = 1; step <= config.maxSteps; step++) {
+      if (step > 1) await verifySandbox();
       const { message, tokens, promptTokens } = await askModel(
         history,
         describeTools(tools),
@@ -91,11 +108,13 @@ export const createAgent = (
       // Модель просит инструменты — выполняем по очереди
       for (const call of message.tool_calls) {
         log("⚙ " + call.function.name + " " + call.function.arguments);
-        const result = await runTool(
-          tools,
-          call.function.name,
-          call.function.arguments,
-        );
+        let result: string;
+        try {
+          result = await runTool(tools, call.function.name, call.function.arguments);
+        } catch (error) {
+          if (error instanceof SandboxFatalError) stopped = error;
+          throw error;
+        }
         if (result.startsWith("Ошибка")) log("✗ " + result);
 
         // Результат обязательно подписываем id вызова, чтобы модель поняла, к чему он

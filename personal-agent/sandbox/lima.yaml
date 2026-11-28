@@ -1,0 +1,39 @@
+minimumLimaVersion: 2.0.0
+base:
+  - template:_images/ubuntu-lts
+cpus: 2
+memory: 2GiB
+disk: 16GiB
+mounts: []
+env: {}
+propagateProxyEnv: false
+networkOpts:
+  hostLoopback: false
+ssh:
+  forwardAgent: false
+  forwardX11: false
+containerd:
+  system: false
+  user: false
+portForwards:
+  - guestPortRange: [1, 65535]
+    ignore: true
+provision:
+  - mode: system
+    script: |
+      #!/bin/sh
+      set -eu
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y docker.io
+      systemctl enable --now docker
+      usermod -aG docker '{{.User}}'
+      install -d -m 0700 -o 10001 -g 10001 /srv/agent-workspace
+      # Только установщик загружает образ. Во время работы используется --pull=never.
+      docker pull python:3.13-alpine
+probes:
+  - script: |
+      #!/bin/sh
+      set -eu
+      sudo docker --host unix:///var/run/docker.sock info >/dev/null
+      test "$(stat -c '%u:%g:%a' /srv/agent-workspace)" = '10001:10001:700'

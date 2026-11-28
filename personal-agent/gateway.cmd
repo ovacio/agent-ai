@@ -1,4 +1,7 @@
 @echo off
+setlocal
 cd /d "%~dp0"
-for /f "usebackq eol=# tokens=*" %%i in (".env") do set "%%i"
-litellm --config litellm_config.yaml --port 4000
+where docker >nul 2>&1 || (echo Docker with Docker Compose is required. 1>&2 & exit /b 127)
+if not defined GATEWAY_ENV_FILE set "GATEWAY_ENV_FILE=gateway.env"
+docker compose --parallel 1 --env-file "%GATEWAY_ENV_FILE%" -f compose.gateway.yaml up
+exit /b %errorlevel%
