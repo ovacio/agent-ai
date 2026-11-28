@@ -6,11 +6,13 @@
   "private": true,
   "scripts": {
     "start": "bun src/cli.ts",
-    "test": "bun test/agent.test.ts",
+    "test": "bun --no-env-file test/gateway.test.ts && bun --no-env-file test/agent.test.ts",
+    "test:gateway": "bun --no-env-file test/gateway.test.ts",
     "typecheck": "tsc"
   },
   "devDependencies": {
     "@types/bun": "latest",
+    "@types/node": "^26.6.11",
     "typescript": "^5.8.0"
   }
 }

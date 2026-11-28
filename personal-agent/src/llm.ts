@@ -1,42 +1,95 @@
-// Отправка сообщений нейросети через шлюз LiteLLM.
-
+// Все обращения ядра к моделям проходят через LiteLLM Proxy.
 import { config } from "./config.ts";
 
-// Одно сообщение в диалоге: кто сказал (role) и что (content).
-// role бывает: "system" (инструкция), "user" (вы), "assistant" (модель), "tool" (результат инструмента).
+type ToolCall = {
+  id: string;
+  type: "function";
+  function: { name: string; arguments: string };
+};
+
 export type Message = {
   role: string;
   content: string | null;
-  tool_calls?: any[];     // есть, если модель просит вызвать инструменты
-  tool_call_id?: string;  // есть у результатов инструментов
+  tool_calls?: ToolCall[];
+  tool_call_id?: string;
 };
 
-// Отправляем историю диалога и список инструментов, получаем ответ модели.
-// model — какую модель из litellm_config.yaml использовать (по умолчанию основную).
-export const askModel = async (messages: Message[], tools: any[], model = config.model) => {
-  const response = await fetch(config.gatewayUrl + "/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Authorization": "Bearer " + config.gatewayKey,
-    },
-    body: JSON.stringify({
-      model: model,
-      messages: messages,
-      tools: tools.length > 0 ? tools : undefined, // пустой список не отправляем
-    }),
-  });
-
-  // Если шлюз ответил ошибкой — показываем её текст
-  if (!response.ok) {
-    throw new Error("Шлюз ответил " + response.status + ": " + (await response.text()));
+function gatewayEndpoint(path: string): URL {
+  let url: URL;
+  try {
+    url = new URL(config.gatewayUrl);
+  } catch {
+    throw new Error("Укажите корректный HTTP(S)-адрес LiteLLM в GATEWAY_URL.");
   }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error("GATEWAY_URL должен быть HTTP(S)-адресом LiteLLM без ключа, параметров и фрагмента.");
+  }
+  url.pathname = url.pathname.replace(/\/+$/, "").replace(/\/v1$/, "") + "/v1/" + path;
+  return url;
+}
 
-  const data = await response.json();
+function httpError(status: number, body: string): Error {
+  const prefix = "Шлюз LiteLLM (HTTP " + status + "). ";
+  let detail = "Проверьте параметры запроса и журнал шлюза.";
+  if (status === 402 || /budget[_ ]?exceeded|insufficient_quota/i.test(body)) detail = "Исчерпан бюджет или квота.";
+  else if (status === 401 || status === 403) detail = "Проверьте виртуальный ключ агента и доступ к модели.";
+  else if (status === 404) detail = "Маршрут или модель недоступны. Проверьте конфигурацию шлюза.";
+  else if (status === 408 || status === 504) detail = "Истекло время ожидания ответа модели.";
+  else if (status === 429) detail = "Достигнут лимит токенов, запросов или одновременных вызовов.";
+  else if (status >= 500) detail = "Шлюз или сервис модели временно недоступен.";
+  return new Error(prefix + detail);
+}
 
-  return {
-    message: data.choices[0].message as Message, // ответ модели
-    tokens: data.usage?.total_tokens ?? 0,             // сколько токенов потрачено всего
-    promptTokens: data.usage?.prompt_tokens ?? 0,      // сколько заняла отправленная история
-  };
+async function post(path: string, body: object) {
+  const url = gatewayEndpoint(path);
+  if (!config.gatewayKey || config.gatewayKey === process.env.LITELLM_MASTER_KEY) {
+    throw new Error("Задайте отдельный виртуальный ключ агента в GATEWAY_KEY.");
+  }
+  if (!Number.isSafeInteger(config.gatewayTimeoutMs) || config.gatewayTimeoutMs < 1 || config.gatewayTimeoutMs > 2147483647) {
+    throw new Error("GATEWAY_TIMEOUT_MS должен быть положительным целым числом до 2147483647.");
+  }
+  const signal = AbortSignal.timeout(config.gatewayTimeoutMs);
+  let response: Response;
+  let text: string;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + config.gatewayKey },
+      body: JSON.stringify(body),
+      redirect: "error",
+      signal,
+    });
+    text = await response.text();
+  } catch {
+    if (signal.aborted) throw new Error("Истекло время ожидания шлюза LiteLLM (" + config.gatewayTimeoutMs + " мс).");
+    throw new Error("Шлюз LiteLLM недоступен. Проверьте GATEWAY_URL и запущен ли сервис.");
+  }
+  if (!response.ok) throw httpError(response.status, text);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error("Шлюз LiteLLM вернул некорректный JSON.");
+  }
+}
+
+function isToolCall(call: any): call is ToolCall {
+  return call?.type === "function" && typeof call.id === "string" &&
+    typeof call.function?.name === "string" && typeof call.function.arguments === "string";
+}
+
+function totalTokens(data: any): number {
+  const tokens = data?.usage?.total_tokens;
+  if (!Number.isSafeInteger(tokens) || tokens < 0) throw new Error("В ответе LiteLLM нет корректного usage.total_tokens.");
+  return tokens;
+}
+
+export const askModel = async (messages: Message[], tools: any[], model = config.model) => {
+  const data = await post("chat/completions", { model, messages, tools: tools.length ? tools : undefined });
+  const message = data?.choices?.[0]?.message;
+  if (message?.role !== "assistant" ||
+      (message.tool_calls != null && !(Array.isArray(message.tool_calls) && message.tool_calls.every(isToolCall))) ||
+      (typeof message.content !== "string" && !(message.content == null && message.tool_calls?.length))) {
+    throw new Error("Шлюз LiteLLM вернул некорректное сообщение ассистента.");
+  }
+  return { message: message as Message, tokens: totalTokens(data), promptTokens: data.usage?.prompt_tokens ?? 0 };
 };

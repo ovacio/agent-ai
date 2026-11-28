@@ -8,6 +8,7 @@ import { resolve } from "node:path";
 export const config = {
   gatewayUrl: process.env.GATEWAY_URL || "http://localhost:4000", // адрес LiteLLM
   gatewayKey: process.env.GATEWAY_KEY || "", // пароль от LiteLLM
+  gatewayTimeoutMs: Number(process.env.GATEWAY_TIMEOUT_MS || 65000),
   model: process.env.MODEL || "main", // имя модели из litellm_config.yaml
   workspace: resolve(process.env.WORKSPACE || "./workspace"), // папка, где работает агент
   maxSteps: Number(process.env.MAX_STEPS || 25), // сколько раз подряд можно звать модель

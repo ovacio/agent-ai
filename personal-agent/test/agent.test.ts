@@ -45,6 +45,7 @@ const server = Bun.serve({
 
 // Настраиваем агента на фальшивый шлюз и временную папку
 process.env.GATEWAY_URL = "http://localhost:" + server.port;
+process.env.GATEWAY_KEY = crypto.randomUUID();
 process.env.WORKSPACE = mkdtempSync(join(tmpdir(), "agent-"));
 
 const { createAgent } = await import("../src/agent.ts");

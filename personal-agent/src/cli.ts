@@ -10,6 +10,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { findSkills } from "./tools/skills.ts";
 import { connectAllMcp, stopAllMcp } from "./tools/mcp.ts";
 
+// Shell и MCP наследуют окружение CLI. Секреты шлюза принадлежат другому процессу.
+if (process.env.GIGACHAT_CREDENTIALS || process.env.LITELLM_MASTER_KEY) {
+  console.error("Перенесите GIGACHAT_CREDENTIALS и LITELLM_MASTER_KEY из окружения агента в gateway.env.");
+  process.exit(1);
+}
+
 // Цвета в терминале
 const gray = (text: string) => "\x1b[90m" + text + "\x1b[0m";
 const cyan = (text: string) => "\x1b[96m" + text + "\x1b[0m";
