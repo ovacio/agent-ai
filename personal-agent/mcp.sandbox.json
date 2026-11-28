@@ -1,0 +1,25 @@
+{
+  "servers": [
+    {
+      "name": "time",
+      "image": "personal-agent-mcp-time:local",
+      "command": ["/opt/mcp/.venv/bin/python", "-I", "-B", "-m", "mcp_server_time", "--local-timezone", "Asia/Tomsk"],
+      "workspace": "none",
+      "tools": {
+        "get_current_time": { "approval": false },
+        "convert_time": { "approval": false },
+        "get_time_ago": { "approval": false }
+      }
+    },
+    {
+      "name": "everything",
+      "image": "personal-agent-mcp-everything:local",
+      "command": ["/usr/local/bin/node", "--max-old-space-size=64", "/opt/mcp/dist/index.js", "stdio"],
+      "workspace": "none",
+      "tools": {
+        "echo": { "approval": false },
+        "get-sum": { "approval": false }
+      }
+    }
+  ]
+}

@@ -25,6 +25,9 @@ function gatewayEndpoint(path: string): URL {
     throw new Error("GATEWAY_URL должен быть HTTP(S)-адресом LiteLLM без ключа, параметров и фрагмента.");
   }
   url.pathname = url.pathname.replace(/\/+$/, "").replace(/\/v1$/, "") + "/v1/" + path;
+  if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+    throw new Error("GATEWAY_URL должен указывать на локальный шлюз. Прямые вызовы внешних API запрещены.");
+  }
   return url;
 }
 

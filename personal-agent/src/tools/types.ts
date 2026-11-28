@@ -1,8 +1,5 @@
 // Общие вещи для всех инструментов.
 
-import { resolve } from "node:path";
-import { config } from "../config.ts";
-
 // Как выглядит любой инструмент
 export type Tool = {
   name: string;                          // имя, по которому модель его вызывает
@@ -11,14 +8,15 @@ export type Tool = {
   run: (args: any) => Promise<string>;   // что делаем на самом деле
 };
 
-// Превращаем путь в полный и проверяем, что он внутри рабочей папки.
-// Так агент не сможет залезть, например, в C:\Windows.
+// Только логический путь контейнера. openat/dir_fd + O_NOFOLLOW в адаптере
+// проверяет фактический доступ. Файловых операций на хосте здесь нет.
 export const safePath = (path: string): string => {
-  const fullPath = resolve(config.workspace, path);
-  if (!fullPath.startsWith(config.workspace)) {
+  if (typeof path !== "string" || path.includes("\0") || path.includes("\\")) throw new Error("Некорректный путь");
+  const relative = path === "/workspace" ? "." : path.startsWith("/workspace/") ? path.slice(11) : path;
+  if (relative.startsWith("/") || relative.split("/").includes("..")) {
     throw new Error("Нельзя выходить за пределы рабочей папки: " + path);
   }
-  return fullPath;
+  return relative;
 };
 
 // Если текст слишком длинный — оставляем начало и конец, середину выкидываем.

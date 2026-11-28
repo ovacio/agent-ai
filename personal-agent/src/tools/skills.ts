@@ -1,6 +1,5 @@
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { config } from "../config.ts";
 import type { Tool } from "./types.ts";
 
 type Skill = { name: string; description: string; path: string };
@@ -13,11 +12,16 @@ export const findSkills = async (): Promise<Skill[]> => {
   if (!existsSync(skillsFolder)) {
     return skills;
   }
+  if (lstatSync(skillsFolder).isSymbolicLink()) throw new Error("Каталог навыков не должен быть ссылкой");
 
   const glob = new Bun.Glob("*/SKILL.md");
 
   for await (const file of glob.scan(skillsFolder)) {
     const path = join(skillsFolder, file);
+    if (lstatSync(dirname(path)).isSymbolicLink() || lstatSync(path).isSymbolicLink() ||
+        !lstatSync(path).isFile() || lstatSync(path).nlink !== 1 || lstatSync(path).size > 1024 * 1024) {
+      throw new Error("Небезопасный файл навыка: " + file);
+    }
 
     const readFileText = await Bun.file(path).text();
 

@@ -37,6 +37,13 @@ try {
     { path: "/proxy/v1/chat/completions", model: config.model },
     { path: "/proxy/v1/chat/completions", model: config.compactModel },
   ]);
+  const localGateway = config.gatewayUrl;
+  config.gatewayUrl = "https://api.giga.chat";
+  await assert.rejects(askModel([message], []), /Прямые вызовы внешних API запрещены/);
+  assert.equal(requests.length, 2, "Прямой вызов провайдера не отправлен");
+  config.gatewayUrl = localGateway;
+  reply = () => new Response(null, { status: 307, headers: { location: "https://api.giga.chat/v1/chat/completions" } });
+  await assert.rejects(askModel([message], []), /недоступен/);
   reply = () => new Response("{");
   await assert.rejects(askModel([message], []), /JSON/);
   reply = () => Response.json({});
