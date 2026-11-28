@@ -1,0 +1,25 @@
+model_list:
+  - model_name: main
+    litellm_params:
+      model: gigachat/GigaChat-3-Ultra
+      api_key: os.environ/GIGACHAT_CREDENTIALS
+      api_base: https://api.giga.chat/v1
+      ssl_verify: false
+
+  - model_name: backup
+    litellm_params:
+      model: gigachat/GigaChat-2-Max
+      api_key: os.environ/GIGACHAT_CREDENTIALS
+      ssl_verify: false
+
+  - model_name: cheap
+    litellm_params:
+      model: gigachat/GigaChat-2
+      api_key: os.environ/GIGACHAT_CREDENTIALS
+      ssl_verify: false
+
+router_settings:
+  fallbacks: [{"main": ["backup"]}]
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

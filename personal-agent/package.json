@@ -1,0 +1,16 @@
+{
+  "name": "personal-agent",
+  "version": "0.1.0",
+  "description": "Персональный агент с самодельным ядром",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "bun src/cli.ts",
+    "test": "bun test/agent.test.ts",
+    "typecheck": "tsc"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.8.0"
+  }
+}

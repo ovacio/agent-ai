@@ -1,0 +1,29 @@
+# Зависимости (ставятся заново через bun install)
+node_modules/
+
+# Секреты — ключи никогда не коммитим
+.env
+*.env
+!.env.example
+
+# Рабочая папка агента — личные файлы, заметки, результаты работы
+workspace/
+
+# MCP-серверы: зависимости и временные файлы Python
+mcp/*/node_modules/
+mcp/*/.venv/
+__pycache__/
+*.pyc
+
+# Логи
+*.log
+logs/
+
+# Системные файлы macOS и Windows
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Настройки редакторов
+.vscode/
+.idea/
