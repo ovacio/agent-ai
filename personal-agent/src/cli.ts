@@ -16,7 +16,7 @@ const cyan = (text: string) => "\x1b[96m" + text + "\x1b[0m";
 const red = (text: string) => "\x1b[91m" + text + "\x1b[0m";
 const orange = (text: string) => "\x1b[38;5;208m" + text + "\x1b[0m";
 
-const agentsPath = join(config.workspace, "AGENTS.md");
+const agentsPath = join(process.cwd(), "AGENTS.md");
 const agentsText = existsSync(agentsPath)
   ? readFileSync(agentsPath, "utf8")
   : "";

@@ -5,7 +5,7 @@ import type { Tool } from "./types.ts";
 
 type Skill = { name: string; description: string; path: string };
 
-const skillsFolder = join(config.workspace, "skills");
+const skillsFolder = join(process.cwd(), "skills");
 
 export const findSkills = async (): Promise<Skill[]> => {
   const skills: Skill[] = [];
@@ -24,7 +24,7 @@ export const findSkills = async (): Promise<Skill[]> => {
     const nameFromFile =
       readFileText.match(/name:\s*(.+)/)?.[1]?.trim() || dirname(file);
     const descriptonFromFile =
-      readFileText.match(/name:\s*(.+)/)?.[1]?.trim() || "";
+      readFileText.match(/description:\s*(.+)/)?.[1]?.trim() || "";
 
     skills.push({
       name: nameFromFile,
