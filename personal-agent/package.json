@@ -6,7 +6,7 @@
   "private": true,
   "scripts": {
     "start": "bun src/cli.ts",
-    "test": "bun --no-env-file test/gateway.test.ts && bun --no-env-file test/agent.test.ts && bun --no-env-file test/sandbox.test.ts && bun --no-env-file test/mcp.test.ts",
+    "test": "bun --no-env-file test/gateway.test.ts && bun --no-env-file test/agent.test.ts && bun --no-env-file test/sandbox.test.ts && bun --no-env-file test/mcp.test.ts && bun --no-env-file test/broker.test.ts",
     "test:gateway": "bun --no-env-file test/gateway.test.ts",
     "test:sandbox": "bun --no-env-file test/sandbox.test.ts",
     "test:sandbox:integration": "bun --no-env-file test/sandbox.integration.ts",

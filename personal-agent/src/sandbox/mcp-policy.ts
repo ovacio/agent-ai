@@ -1,10 +1,11 @@
 import { constants, closeSync, fstatSync, openSync, readFileSync } from "node:fs";
 import { SandboxFatalError } from "../security.ts";
 import type { WorkspaceAccess } from "./index.ts";
+import { BROKER_OPERATION, type BrokerOperation } from "../integrations/gateway.ts";
 
 export type McpPolicy = Readonly<{
   name: string; image: string; command: readonly string[]; workspace: WorkspaceAccess;
-  tools: Readonly<Record<string, Readonly<{ approval: boolean }>>>;
+  tools: Readonly<Record<string, Readonly<{ approval: boolean; broker?: BrokerOperation }>>>;
 }>;
 const object = (value: any) => value !== null && typeof value === "object" && !Array.isArray(value);
 const keys = (value: object, expected: string[]) => Object.keys(value).every((key) => expected.includes(key));
@@ -23,12 +24,13 @@ export function parseMcpPolicies(value: unknown): readonly McpPolicy[] {
         !s.command.every((v: any) => typeof v === "string" && v.length > 0 && Buffer.byteLength(v) <= 1024 && !v.includes("\0")) ||
         !s.command[0].startsWith("/") || !["none", "read-only", "read-write"].includes(s.workspace) ||
         !object(s.tools) || !Object.keys(s.tools).length || Object.keys(s.tools).length > 32) fail();
-    const tools: Record<string, Readonly<{ approval: boolean }>> = Object.create(null);
+    const tools: Record<string, Readonly<{ approval: boolean; broker?: BrokerOperation }>> = Object.create(null);
     for (const [name, options] of Object.entries(s.tools) as [string, any][]) {
       if (!/^[a-zA-Z0-9_.-]{1,40}$/.test(name) || s.name.length + name.length + 2 > 64 ||
-          !object(options) || !keys(options, ["approval"]) || typeof options.approval !== "boolean" ||
+          !object(options) || !keys(options, ["approval", "broker"]) || typeof options.approval !== "boolean" ||
+          (Object.hasOwn(options, "broker") && options.broker !== BROKER_OPERATION) ||
           (s.workspace === "read-write" && options.approval !== true)) fail();
-      tools[name] = Object.freeze({ approval: options.approval });
+      tools[name] = Object.freeze({ approval: options.approval, ...(options.broker ? { broker: options.broker } : {}) });
     }
     names.add(s.name);
     return Object.freeze({ name: s.name, image: s.image, command: Object.freeze([...s.command]), workspace: s.workspace, tools: Object.freeze(tools) });

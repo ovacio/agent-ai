@@ -1,14 +1,38 @@
 """Одноразовый MCP stdio клиент. Никогда не выполняет запросы сервера на хосте."""
 import json
 import os
+import select
 import selectors
 import subprocess
 import sys
 import time
 
 VERSION = "2025-11-25"
+VERSIONS = {VERSION, "2025-06-18", "2024-11-05"}
 MAX_WIRE = 256 * 1024
 MAX_MESSAGES = 256
+BROKER_CAPABILITY = "personal-agent/integrations"
+BROKER_METHOD = "personal-agent/integrations/read"
+
+
+def strict_json(raw):
+    def pairs(items):
+        value = {}
+        for key, item in items:
+            if key in value:
+                raise RuntimeError("MCP: повторяющийся ключ JSON")
+            value[key] = item
+        return value
+
+    def invalid_constant(_):
+        raise RuntimeError("MCP: нечисловая JSON константа")
+
+    return json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw,
+                      object_pairs_hook=pairs, parse_constant=invalid_constant)
+
+
+def valid_id(value):
+    return (type(value) is int and abs(value) <= 2**53 - 1) or (isinstance(value, str) and 0 < len(value) <= 128)
 
 
 class ToolError(Exception):
@@ -29,23 +53,57 @@ class Session:
         self.messages = 0
         self.last_id = 0
         self.deadline = time.monotonic() + 27
+        self.request_deadline = self.deadline
+        self.server_ids = set()
+        self.broker_operation = None
+        self.broker_id = 0
+        os.set_blocking(self.process.stdin.fileno(), False)
 
     def send(self, value):
-        self.process.stdin.write(json.dumps(value, ensure_ascii=False).encode() + b"\n")
-        self.process.stdin.flush()
+        data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode() + b"\n"
+        if len(data) > 65536:
+            raise RuntimeError("MCP: исходящий пакет слишком большой")
+        deadline = min(self.request_deadline, self.deadline, time.monotonic() + 3)
+        while data:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("MCP: сервер не читает stdin")
+            if select.select([], [self.process.stdin], [], 0.1)[1]:
+                try:
+                    count = os.write(self.process.stdin.fileno(), data)
+                    data = data[count:]
+                except BlockingIOError:
+                    pass
 
     def receive(self):
         while True:
-            if time.monotonic() >= self.deadline:
+            if time.monotonic() >= min(self.deadline, self.request_deadline):
                 raise RuntimeError("MCP: превышен срок ответа")
             if b"\n" in self.buffer:
                 line, self.buffer = self.buffer.split(b"\n", 1)
                 self.messages += 1
                 if self.messages > MAX_MESSAGES:
                     raise RuntimeError("MCP: слишком много сообщений")
-                value = json.loads(line)
+                value = strict_json(line)
                 if not isinstance(value, dict) or value.get("jsonrpc") != "2.0":
                     raise RuntimeError("MCP: некорректное сообщение")
+                if "method" in value:
+                    if set(value) - {"jsonrpc", "id", "method", "params"} or not isinstance(value["method"], str) or not 0 < len(value["method"]) <= 200:
+                        raise RuntimeError("MCP: некорректный запрос")
+                    if "params" in value and not isinstance(value["params"], dict):
+                        raise RuntimeError("MCP: некорректные params")
+                    if "id" in value:
+                        if not valid_id(value["id"]) or value["id"] in self.server_ids:
+                            raise RuntimeError("MCP: некорректный или повторный ID запроса")
+                        self.server_ids.add(value["id"])
+                else:
+                    if set(value) - {"jsonrpc", "id", "result", "error"} or not valid_id(value.get("id")) or ("result" in value) == ("error" in value):
+                        raise RuntimeError("MCP: некорректный ответ")
+                    if "result" in value and not isinstance(value["result"], dict):
+                        raise RuntimeError("MCP: результат должен быть объектом")
+                    if "error" in value:
+                        error = value["error"]
+                        if not isinstance(error, dict) or set(error) - {"code", "message", "data"} or type(error.get("code")) is not int or not isinstance(error.get("message"), str):
+                            raise RuntimeError("MCP: некорректная ошибка")
                 return value
             events = self.selector.select(min(0.2, max(0, self.deadline - time.monotonic())))
             for key, _ in events:
@@ -62,19 +120,34 @@ class Session:
                 raise RuntimeError("MCP: сервер закрыл соединение")
 
     def ask(self, method, params=None):
+        self.request_deadline = min(self.deadline, time.monotonic() + (12 if method == "tools/call" else 8))
         self.last_id += 1
         request_id = self.last_id
         self.send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}})
         while True:
             message = self.receive()
             if "method" in message:
-                if not isinstance(message["method"], str):
-                    raise RuntimeError("MCP: некорректный метод")
                 if "id" in message:
                     # Не объявляем sampling/roots/elicitation. Даже нарушающий
                     # протокол сервер получает отказ, а не вызов ядра или API.
                     if message["method"] == "ping":
                         self.send({"jsonrpc": "2.0", "id": message["id"], "result": {}})
+                    elif message["method"] == BROKER_METHOD and self.broker_operation and method == "tools/call":
+                        self.broker_id += 1
+                        if self.broker_id > 4:
+                            raise RuntimeError("MCP: слишком много обращений к брокеру")
+                        # Этот адаптер НЕ является границей разрешений: ядро повторно
+                        # проверяет операцию/аргументы независимо от всего контейнера.
+                        print(json.dumps({"id": self.broker_id, "broker": message.get("params", {})}), flush=True)
+                        if not select.select([sys.stdin.buffer], [], [], 3)[0]:
+                            raise RuntimeError("MCP: брокер не ответил")
+                        reply = strict_json(sys.stdin.buffer.readline(32769))
+                        if reply.get("id") != self.broker_id or ("result" in reply) == ("error" in reply):
+                            raise RuntimeError("MCP: некорректный ответ брокера")
+                        if "error" in reply:
+                            self.send({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32602, "message": "Broker request denied or unavailable"}})
+                        else:
+                            self.send({"jsonrpc": "2.0", "id": message["id"], "result": reply["result"]})
                     else:
                         self.send({"jsonrpc": "2.0", "id": message["id"], "error": {
                             "code": -32601, "message": "Client method is not permitted by sandbox policy"}})
@@ -90,13 +163,40 @@ class Session:
             return message["result"]
 
     def close(self):
-        self.selector.close()
         try:
             self.process.stdin.close()
-            self.process.wait(timeout=0.3)
-        except (OSError, subprocess.TimeoutExpired):
-            self.process.kill()
+            deadline = time.monotonic() + 0.3
+            # Учитываем вывод и после последнего ответа, пока сервер закрывается.
+            # Повторный ответ/запрос после окончания операции не принимается.
+            while True:
+                while b"\n" in self.buffer:
+                    line, self.buffer = self.buffer.split(b"\n", 1)
+                    self.messages += 1
+                    value = strict_json(line)
+                    if self.messages > MAX_MESSAGES or not isinstance(value, dict) or value.get("jsonrpc") != "2.0" or set(value) - {"jsonrpc", "method", "params"} or not isinstance(value.get("method"), str) or not value["method"].startswith("notifications/") or ("params" in value and not isinstance(value["params"], dict)):
+                        raise RuntimeError("MCP: лишнее сообщение после ответа")
+                if not self.selector.get_map() or time.monotonic() >= deadline:
+                    break
+                for key, _ in self.selector.select(0.02):
+                    data = os.read(key.fileobj.fileno(), 8192)
+                    if not data:
+                        self.selector.unregister(key.fileobj)
+                        continue
+                    self.bytes += len(data)
+                    if self.bytes > MAX_WIRE:
+                        raise RuntimeError("MCP: переполнение при завершении")
+                    if key.fileobj is self.process.stdout:
+                        self.buffer += data
+            if self.buffer:
+                raise RuntimeError("MCP: незавершённое сообщение")
+            code = self.process.poll()
+            if code is not None and code != 0:
+                raise RuntimeError("MCP: аварийное завершение сервера")
+        finally:
+            if self.process.poll() is None:
+                self.process.kill()
             self.process.wait(timeout=1)
+            self.selector.close()
         # Остальные процессы того же PID namespace удалит Docker вместе с контейнером.
 
 
@@ -112,10 +212,19 @@ def execute(request):
         raise RuntimeError("MCP: инструмент запрещён")
     session = Session(command)
     try:
-        initialized = session.ask("initialize", {"protocolVersion": VERSION, "capabilities": {},
+        broker_operation = request.get("brokerOperation")
+        capabilities = {"experimental": {BROKER_CAPABILITY: {"operations": [broker_operation]}}} if broker_operation else {}
+        initialized = session.ask("initialize", {"protocolVersion": VERSION, "capabilities": capabilities,
             "clientInfo": {"name": "personal-agent-sandbox", "version": "1.0"}})
-        if not isinstance(initialized, dict) or initialized.get("protocolVersion") != VERSION or not isinstance(initialized.get("capabilities", {}).get("tools"), dict):
+        if initialized.get("protocolVersion") not in VERSIONS or not isinstance(initialized.get("capabilities"), dict) or not isinstance(initialized["capabilities"].get("tools"), dict):
             raise RuntimeError("MCP: несовместимый протокол или нет поддержки tools")
+        info = initialized.get("serverInfo")
+        if not isinstance(info, dict) or not all(isinstance(info.get(key), str) and 0 < len(info[key]) <= 200 for key in ("name", "version")):
+            raise RuntimeError("MCP: отсутствует serverInfo")
+        if broker_operation:
+            if initialized["capabilities"].get("experimental", {}).get(BROKER_CAPABILITY) != {"operations": [broker_operation]}:
+                raise RuntimeError("MCP: расширение брокера не согласовано")
+            session.broker_operation = broker_operation
         session.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         tools, names, cursors = [], set(), set()
         cursor = None
@@ -153,7 +262,7 @@ def execute(request):
         if not isinstance(arguments, dict):
             raise ToolError("MCP: аргументы должны быть объектом")
         result = session.ask("tools/call", {"name": request["tool"], "arguments": arguments})
-        if not isinstance(result, dict) or not isinstance(result.get("content"), list):
+        if not isinstance(result.get("content"), list) or len(result["content"]) > 128 or ("isError" in result and type(result["isError"]) is not bool) or ("structuredContent" in result and not isinstance(result["structuredContent"], dict)):
             raise RuntimeError("MCP: некорректный результат инструмента")
         texts = []
         for part in result["content"]:
@@ -163,7 +272,11 @@ def execute(request):
                 if not isinstance(part.get("text"), str):
                     raise RuntimeError("MCP: некорректный текст результата")
                 texts.append(part["text"])
-        text = "\n".join(texts)[:20000] or "(нет текстовых данных)"
+            else:
+                raise RuntimeError("MCP: поддерживаются только текстовые результаты")
+        text = "\n".join(texts) or "(нет текстовых данных)"
+        if len(text.encode()) > 32768:
+            raise RuntimeError("MCP: результат слишком большой")
         if result.get("isError"):
             raise ToolError(text)
         return text
@@ -173,11 +286,11 @@ def execute(request):
 
 if __name__ == "__main__":
     try:
-        raw = sys.stdin.buffer.read(65537)
+        raw = sys.stdin.buffer.readline(65537)
         if len(raw) > 65536:
             raise RuntimeError("MCP: запрос слишком большой")
-        value = execute(json.loads(raw))
-        print(json.dumps({"result": value}, ensure_ascii=False))
+        value = execute(strict_json(raw))
+        print(json.dumps({"result": value}, ensure_ascii=False, allow_nan=False), flush=True)
     except ToolError as error:
         print(json.dumps({"error": str(error)}, ensure_ascii=False))
     except Exception:

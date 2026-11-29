@@ -17,6 +17,8 @@ for (const changes of [
   { image: "https://api.giga.chat" }, { command: "sh" }, { command: ["relative-command"] },
   { workspace: "host" }, { workspace: "read-write" }, { tools: {} }, { tools: { probe: {} } },
   { tools: { "../secret": { approval: false } } }, { tools: { probe: { approval: false, env: {} } } },
+  { tools: { probe: { approval: false, broker: "fetch" } } },
+  { tools: { probe: { approval: false, broker: "calendar.create_event" } } },
 ]) assert.throws(() => parse({ ...policy, ...changes }), SandboxFatalError);
 assert.throws(() => parseMcpPolicies({ servers: [policy, policy] }), SandboxFatalError);
 
@@ -51,6 +53,10 @@ setApprovalHandler(async ({ action, details }) => { confirmation = action + deta
 await writeTools[0].run({ path: "notes/a" });
 assert.equal(calls.at(-1)!.workspace, "read-write");
 assert.ok(confirmation.includes("MCP test / probe") && confirmation.includes("notes/a"));
+const mutable = { path: "approved" };
+setApprovalHandler(async () => { mutable.path = "changed-during-confirmation"; return true; });
+await writeTools[0].run(mutable);
+assert.deepEqual(calls.at(-1)!.request.arguments, { path: "approved" }, "Исполнение использует точный подтверждённый снимок аргументов");
 setApprovalHandler(async () => false);
 
 for (const catalogue of [[], [{ name: "not-allowed", description: "x", inputSchema: { type: "object" } }],
@@ -66,7 +72,7 @@ assert.ok(!noFiles.includes("--mount"));
 assert.ok(noFiles.includes("--network=none") && noFiles.includes("--read-only"));
 const readOnly = containerArgs("mcp", image, 30, { adapter: "mcp", workspace: "read-only" });
 assert.ok(readOnly.some((arg) => arg.endsWith(",readonly")));
-for (const name of ["time", "everything"] as const) {
+for (const name of ["time", "everything", "probe"] as const) {
   const files = mcpBuildFiles(name);
   assert.ok(![...files.keys()].some((file) => /(^|\/)(\.env|gateway\.env|node_modules|\.venv|\.git|\.aws)(\/|$)/.test(file)));
   const archive = packTar(files);

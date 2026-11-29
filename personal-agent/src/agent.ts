@@ -58,7 +58,11 @@ export const createAgent = (
 
   const verifySandbox = async () => {
     if (stopped) throw stopped;
-    try { await ensureExecutionReady(); }
+    try {
+      await ensureExecutionReady();
+      // Каждое MCP-соединение проверяется один раз, включая pinned image ID.
+      for (const check of new Set(tools.map((tool) => tool.ensureReady).filter(Boolean))) await check!();
+    }
     catch (error) {
       if (error instanceof SandboxFatalError) stopped = error;
       throw error;

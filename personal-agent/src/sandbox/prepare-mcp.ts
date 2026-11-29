@@ -3,7 +3,8 @@ import { sandbox, runLima, VM } from "./index.ts";
 import { mcpBuildFiles, mcpImages, packTar, type McpImageName } from "./mcp-build-context.ts";
 
 await sandbox.assertReady();
-for (const name of Object.keys(mcpImages) as McpImageName[]) {
+const targets: McpImageName[] = process.argv.includes("--test-fixtures") ? ["time", "everything", "probe"] : ["time", "everything"];
+for (const name of targets) {
   const files = mcpBuildFiles(name);
   const archive = packTar(files);
   console.log("Сборка " + mcpImages[name] + " в отдельной ВМ: " + files.size + " разрешённых файлов, " + archive.length + " байт.");

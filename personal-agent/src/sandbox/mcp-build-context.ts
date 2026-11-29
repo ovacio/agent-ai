@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-export const mcpImages = Object.freeze({ time: "personal-agent-mcp-time:local", everything: "personal-agent-mcp-everything:local" });
+export const mcpImages = Object.freeze({ time: "personal-agent-mcp-time:local", everything: "personal-agent-mcp-everything:local", probe: "personal-agent-mcp-probe:local" });
 export type McpImageName = keyof typeof mcpImages;
 
 function readSource(path: string): Buffer {
@@ -28,6 +28,10 @@ export function mcpBuildFiles(name: McpImageName): Map<string, Buffer> {
   const files = new Map<string, Buffer>();
   const add = (source: string, target = source) => files.set(target, readSource(join(folder, source)));
   files.set("Dockerfile", readSource(join(root, "sandbox", "mcp-" + name + ".Dockerfile")));
+  if (name === "probe") {
+    files.set("mcp-probe.py", readSource(join(root, "test", "fixtures", "mcp-probe.py")));
+    return files;
+  }
   const walk = (directory: string, extension: string) => {
     const full = join(folder, directory);
     const stat = lstatSync(full);

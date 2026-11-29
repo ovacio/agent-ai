@@ -61,6 +61,11 @@ try {
   const beforeLoss = requests;
   await assert.rejects(lostBetweenSteps.ask("тест"), SandboxFatalError);
   assert.equal(requests, beforeLoss + 1, "Перед повторным запросом модели готовность ВМ проверяется заново");
+  const beforeMissingImage = requests;
+  const missingImage = createAgent([{ ...tools[0], ensureReady: async () => { throw new SandboxFatalError("Нет закреплённого образа MCP"); } }], "test", () => {}, ready);
+  await assert.rejects(missingImage.ask("MCP"), SandboxFatalError);
+  await assert.rejects(missingImage.compact(), SandboxFatalError);
+  assert.equal(requests, beforeMissingImage, "Без образа MCP запрещены диалог и compaction");
   console.log("✓ Цикл ядра, ошибки инструментов и остановка при сбое песочницы");
 } finally {
   await server.stop(true);
