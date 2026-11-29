@@ -1,0 +1,48 @@
+# Изолированный тест: ни gateway.env, ни рабочая база не используются.
+# Все образы должны быть заранее подготовлены; сеть Docker — internal.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${TEST_DB_PASSWORD:?Run bun run test:gateway:integration}
+    volumes:
+      - test-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "litellm", "-d", "litellm"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+  provider:
+    image: ghcr.io/berriai/litellm:main-stable@sha256:ce00096d012719d58c52cecfa373f7c6256dd1b0ff08f6fa607e10e9628f1f46
+    entrypoint: ["python", "/test/gateway-provider.py"]
+    environment:
+      TEST_PROVIDER_KEY: ${TEST_PROVIDER_KEY:?Run integration test}
+    volumes:
+      - ./test/fixtures/gateway-provider.py:/test/gateway-provider.py:ro
+  gateway:
+    image: ghcr.io/berriai/litellm:main-stable@sha256:ce00096d012719d58c52cecfa373f7c6256dd1b0ff08f6fa607e10e9628f1f46
+    entrypoint: ["python", "/test/gateway-launch.py"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://litellm:${TEST_DB_PASSWORD}@db:5432/litellm
+      LITELLM_MASTER_KEY: ${TEST_MASTER_KEY:?Run integration test}
+      TEST_PROVIDER_KEY: ${TEST_PROVIDER_KEY}
+      GATEWAY_BUDGET_USD: "10"
+      GATEWAY_BUDGET_PERIOD: 30d
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      ALL_PROXY: ""
+      NO_PROXY: "*"
+    volumes:
+      - ./litellm_config.yaml:/test/production.yaml:ro
+      - ./test/fixtures/gateway-launch.py:/test/gateway-launch.py:ro
+networks:
+  default:
+    internal: true
+volumes:
+  test-data:

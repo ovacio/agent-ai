@@ -25,7 +25,7 @@ const server = Bun.serve({
   },
 });
 process.env.GATEWAY_URL = new URL("proxy/v1/", server.url).href;
-const { askModel } = await import("../src/llm.ts");
+const { askModel, embedTexts } = await import("../src/llm.ts");
 const { config } = await import("../src/config.ts");
 const { compactHistory } = await import("../src/compact.ts");
 const message = { role: "user", content: "пример" };
@@ -37,10 +37,21 @@ try {
     { path: "/proxy/v1/chat/completions", model: config.model },
     { path: "/proxy/v1/chat/completions", model: config.compactModel },
   ]);
+  reply = () => Response.json({ data: [{ index: 1, embedding: [0, 1] }, { index: 0, embedding: [1, 0] }], usage: { total_tokens: 4 } });
+  assert.deepEqual(await embedTexts(["один", "два"]), { vectors: [[1, 0], [0, 1]], tokens: 4 });
+  assert.deepEqual(requests.at(-1), { path: "/proxy/v1/embeddings", model: "embeddings" });
+  for (const data of [[], [{ index: 0, embedding: [] }], [{ index: 1, embedding: [1] }], [{ index: 0, embedding: ["bad"] }]]) {
+    reply = () => Response.json({ data, usage: { total_tokens: 1 } });
+    await assert.rejects(embedTexts(["текст"]), /эмбеддинги/);
+  }
+  await assert.rejects(embedTexts([]), /Некорректный пакет/);
+  await assert.rejects(embedTexts([""]), /Некорректный пакет/);
+  const beforeExternal = requests.length;
   const localGateway = config.gatewayUrl;
   config.gatewayUrl = "https://api.giga.chat";
   await assert.rejects(askModel([message], []), /Прямые вызовы внешних API запрещены/);
-  assert.equal(requests.length, 2, "Прямой вызов провайдера не отправлен");
+  await assert.rejects(embedTexts(["текст"]), /Прямые вызовы внешних API запрещены/);
+  assert.equal(requests.length, beforeExternal, "Прямой вызов провайдера не отправлен");
   config.gatewayUrl = localGateway;
   reply = () => new Response(null, { status: 307, headers: { location: "https://api.giga.chat/v1/chat/completions" } });
   await assert.rejects(askModel([message], []), /недоступен/);
@@ -51,9 +62,13 @@ try {
   for (const [status, expected] of [[401, /ключ/], [429, /лимит/], [503, /недоступен/]] as const) {
     reply = () => new Response("private details", { status });
     await assert.rejects(askModel([message], []), expected);
+    await assert.rejects(embedTexts(["текст"]), expected);
   }
   reply = () => Response.json({ error: { message: "Budget exceeded" } }, { status: 400 });
   await assert.rejects(askModel([message], []), /Исчерпан бюджет/);
+  reply = () => Response.json({ error: { message: "Budget has been exceeded!" } }, { status: 422 });
+  await assert.rejects(askModel([message], []), /Исчерпан бюджет/);
+  await assert.rejects(embedTexts(["текст"]), /Исчерпан бюджет/);
   stall = true;
   config.gatewayTimeoutMs = 20;
   await assert.rejects(askModel([message], []), /время ожидания/);
@@ -62,4 +77,5 @@ try {
 }
 config.gatewayTimeoutMs = 2000;
 await assert.rejects(askModel([message], []), /недоступен/);
-console.log("✓ Клиент шлюза, маршруты, учёт токенов и ошибки");
+await assert.rejects(embedTexts(["текст"]), /недоступен/);
+console.log("✓ Чат, compaction и эмбеддинги через единый шлюз, учёт токенов и отказы без обхода");

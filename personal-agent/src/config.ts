@@ -13,4 +13,5 @@ export const config = {
   contextLimit: Number(process.env.CONTEXT_LIMIT || 20000), // при каком размере истории сжимать (токены)
   keepMessages: Number(process.env.KEEP_MESSAGES || 6), // сколько последних сообщений не трогать
   compactModel: process.env.COMPACT_MODEL || "cheap",
+  embeddingModel: process.env.EMBEDDING_MODEL || "embeddings",
 };

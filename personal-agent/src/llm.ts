@@ -34,7 +34,7 @@ function gatewayEndpoint(path: string): URL {
 function httpError(status: number, body: string): Error {
   const prefix = "Шлюз LiteLLM (HTTP " + status + "). ";
   let detail = "Проверьте параметры запроса и журнал шлюза.";
-  if (status === 402 || /budget[_ ]?exceeded|insufficient_quota/i.test(body)) detail = "Исчерпан бюджет или квота.";
+  if (status === 402 || /budget.{0,40}exceed|insufficient_quota/i.test(body)) detail = "Исчерпан бюджет или квота.";
   else if (status === 401 || status === 403) detail = "Проверьте виртуальный ключ агента и доступ к модели.";
   else if (status === 404) detail = "Маршрут или модель недоступны. Проверьте конфигурацию шлюза.";
   else if (status === 408 || status === 504) detail = "Истекло время ожидания ответа модели.";
@@ -43,7 +43,7 @@ function httpError(status: number, body: string): Error {
   return new Error(prefix + detail);
 }
 
-async function post(path: string, body: object) {
+async function gatewayRequest(path: string, body?: object) {
   const url = gatewayEndpoint(path);
   if (!config.gatewayKey || config.gatewayKey === process.env.LITELLM_MASTER_KEY) {
     throw new Error("Задайте отдельный виртуальный ключ агента в GATEWAY_KEY.");
@@ -56,10 +56,11 @@ async function post(path: string, body: object) {
   let text: string;
   try {
     response = await fetch(url, {
-      method: "POST",
+      method: body === undefined ? "GET" : "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + config.gatewayKey },
-      body: JSON.stringify(body),
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       redirect: "error",
+      proxy: false, // Локальный шлюз не должен уходить через HTTP_PROXY из окружения.
       signal,
     });
     text = await response.text();
@@ -87,7 +88,7 @@ function totalTokens(data: any): number {
 }
 
 export const askModel = async (messages: Message[], tools: any[], model = config.model) => {
-  const data = await post("chat/completions", { model, messages, tools: tools.length ? tools : undefined });
+  const data = await gatewayRequest("chat/completions", { model, messages, tools: tools.length ? tools : undefined });
   const message = data?.choices?.[0]?.message;
   if (message?.role !== "assistant" ||
       (message.tool_calls != null && !(Array.isArray(message.tool_calls) && message.tool_calls.every(isToolCall))) ||
@@ -95,4 +96,34 @@ export const askModel = async (messages: Message[], tools: any[], model = config
     throw new Error("Шлюз LiteLLM вернул некорректное сообщение ассистента.");
   }
   return { message: message as Message, tokens: totalTokens(data), promptTokens: data.usage?.prompt_tokens ?? 0 };
+};
+
+// Единый путь для будущей векторной памяти. Внешний API/ключ провайдера
+// вызывающий код не получает; никаких прямых запросов при отказе шлюза.
+export const embedTexts = async (input: readonly string[], model = config.embeddingModel) => {
+  if (!Array.isArray(input) || !input.length || input.length > 64 ||
+      !input.every((text) => typeof text === "string" && text.trim().length > 0) ||
+      Buffer.byteLength(JSON.stringify(input)) > 65536) throw new Error("Некорректный пакет текстов для эмбеддингов.");
+  const data = await gatewayRequest("embeddings", { model, input, encoding_format: "float" });
+  if (!Array.isArray(data?.data) || data.data.length !== input.length) throw new Error("Шлюз LiteLLM вернул некорректные эмбеддинги.");
+  const vectors: number[][] = new Array(input.length);
+  for (const item of data.data) {
+    if (!Number.isSafeInteger(item?.index) || item.index < 0 || item.index >= input.length || vectors[item.index] ||
+        !Array.isArray(item.embedding) || !item.embedding.length || item.embedding.length > 65536 ||
+        !item.embedding.every((number: unknown) => typeof number === "number" && Number.isFinite(number))) {
+      throw new Error("Шлюз LiteLLM вернул некорректные эмбеддинги.");
+    }
+    vectors[item.index] = item.embedding;
+  }
+  if (!vectors.every((vector) => vector.length === vectors[0].length)) throw new Error("Размеры эмбеддингов не совпадают.");
+  return { vectors, tokens: totalTokens(data) };
+};
+
+// Проверяет доступ тем же ключом, что использует агент; не вызывает модель.
+export const listGatewayModels = async (): Promise<string[]> => {
+  const response = await gatewayRequest("models");
+  if (!Array.isArray(response?.data) || !response.data.every((item: any) => typeof item?.id === "string")) {
+    throw new Error("Некорректный список моделей шлюза.");
+  }
+  return response.data.map((item: { id: string }) => item.id);
 };

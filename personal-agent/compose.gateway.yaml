@@ -47,6 +47,7 @@ services:
       MAIN_MODEL: ${MAIN_MODEL:-gigachat/GigaChat-3-Ultra}
       BACKUP_MODEL: ${BACKUP_MODEL:-gigachat/GigaChat-2-Max}
       CHEAP_MODEL: ${CHEAP_MODEL:-gigachat/GigaChat-2}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gigachat/Embeddings}
       GATEWAY_BUDGET_USD: ${GATEWAY_BUDGET_USD:-1}
       GATEWAY_BUDGET_PERIOD: ${GATEWAY_BUDGET_PERIOD:-30d}
 
