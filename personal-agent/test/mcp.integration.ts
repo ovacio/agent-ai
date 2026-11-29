@@ -1,21 +1,34 @@
 // Настоящий stdio, настоящие серверы и враждебные процессы внутри отдельной ВМ.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Sandbox, runLima, VM, type McpRequest, type WorkspaceAccess } from "../src/sandbox/index.ts";
-import { connectAllMcp, stopAllMcp } from "../src/tools/mcp.ts";
-import { SandboxFatalError } from "../src/security.ts";
+import { connectAllMcp, connectServer, stopAllMcp } from "../src/tools/mcp.ts";
+import { SandboxFatalError, setApprovalHandler } from "../src/security.ts";
+import { parseMcpPolicies } from "../src/sandbox/mcp-policy.ts";
+import { BROKER_OPERATION, IntegrationGateway } from "../src/integrations/gateway.ts";
 
 const base = new Sandbox();
 const image = await base.assertReady();
-const fixture = readFileSync(new URL("./fixtures/mcp-probe.py", import.meta.url), "utf8");
+const probeImage = await base.assertReady("personal-agent-mcp-probe:local");
 const marker = "mcp-test-" + crypto.randomUUID();
 await base.execute("write_file", { path: marker, content: "marker" });
 const hostCanary = join(mkdtempSync(join(tmpdir(), "mcp-private-")), "secret");
 writeFileSync(hostCanary, crypto.randomUUID(), { mode: 0o600 });
 const secret = crypto.randomUUID();
-for (const key of ["GATEWAY_KEY", "GIGACHAT_CREDENTIALS", "LITELLM_MASTER_KEY", "AWS_SECRET_ACCESS_KEY", "INNOCENT_VARIABLE", "HTTPS_PROXY", "SSH_AUTH_SOCK"]) process.env[key] = secret;
+for (const key of ["GIGACHAT_CREDENTIALS", "LITELLM_MASTER_KEY", "AWS_SECRET_ACCESS_KEY", "INNOCENT_VARIABLE", "HTTPS_PROXY", "SSH_AUTH_SOCK", "NEUTRAL_NAME"]) process.env[key] = crypto.randomUUID();
+process.env.GATEWAY_KEY = secret;
+const connectorToken = crypto.randomUUID();
+process.env.CONNECTOR_TOKEN = connectorToken;
+let apiRequests = 0;
+const api = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+  apiRequests++;
+  assert.equal(request.method, "GET");
+  assert.equal(new URL(request.url).pathname + new URL(request.url).search, "/calendar/events?date=2026-11-28");
+  assert.equal(request.headers.get("authorization"), "Bearer " + connectorToken);
+  return Response.json({ events: [{ id: "lecture", title: "MCP test", start: "12:00", end: "13:00" }] });
+} });
 let requests = 0;
 let agentMode = false;
 const gateway = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
@@ -31,12 +44,19 @@ const gateway = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request)
 process.env.GATEWAY_URL = String(gateway.url);
 
 const probeRequest = (mode: string, action: "list" | "call" = "call"): McpRequest => ({
-  command: ["/usr/local/bin/python3", "-I", "-B", "-c", fixture, mode, marker, hostCanary],
+  command: ["/usr/local/bin/python3", "-I", "-B", "/opt/mcp-probe.py", mode, marker, hostCanary, String(api.port)],
   allowedTools: ["probe"], action, tool: "probe", arguments: {},
 });
-const probe = (mode: string, workspace: WorkspaceAccess = "none", box = new Sandbox()) => box.mcp(image, probeRequest(mode), workspace);
+const probe = (mode: string, workspace: WorkspaceAccess = "none", box = new Sandbox()) => box.mcp(probeImage, probeRequest(mode), workspace);
+async function noContainers() {
+  const remaining = await runLima(["shell", "--start=false", "--preserve-env=false", "--workdir=/", VM,
+    "sudo", "-n", "docker", "--host", "unix:///var/run/docker.sock", "ps", "--all", "--quiet", "--filter", "label=personal-agent.sandbox=true"]);
+  assert.equal(remaining.code, 0);
+  assert.equal(remaining.stdout.trim(), "", "Контейнеры MCP удалены");
+}
 async function pass(label: string, test: () => Promise<void>) {
   await test();
+  await noContainers();
   console.log("✓ " + label);
 }
 
@@ -50,15 +70,18 @@ try {
     assert.equal(requests, 0);
   });
   await pass("Некорректный протокол, каталог и пагинация останавливают исполнение", async () => {
-    for (const mode of ["bad-json", "wrong-version", "duplicates", "cursor"]) {
+    for (const mode of ["bad-json", "wrong-version", "bad-server-info", "duplicate-key", "invalid-utf8", "wrong-id", "both-result-error", "bad-error", "bad-result", "bad-server-request", "duplicates", "cursor", "pages", "crash", "raw-bad-envelope"]) {
       const box = new Sandbox();
       await assert.rejects(probe(mode, "none", box), SandboxFatalError);
       await assert.rejects(box.execute("read_file", { path: marker }), SandboxFatalError);
     }
-    await assert.rejects(new Sandbox().mcp(image, { ...probeRequest("normal"), tool: "not-allowed" }), SandboxFatalError);
+    await assert.rejects(new Sandbox().mcp(probeImage, { ...probeRequest("normal"), tool: "not-allowed" }), SandboxFatalError);
+  });
+  await pass("Согласование поддержанной версии, корректная пагинация и удаление фонового процесса", async () => {
+    for (const mode of ["older-version", "pagination", "background"]) assert.equal(await probe(mode), "ok");
   });
   await pass("Переполнение stdout/stderr MCP завершается удалением контейнера", async () => {
-    for (const mode of ["flood", "stderr-flood"]) await assert.rejects(probe(mode), SandboxFatalError);
+    for (const mode of ["flood", "stderr-flood", "shutdown-flood", "messages", "large-result", "duplicate-response"]) await assert.rejects(probe(mode), SandboxFatalError);
   });
   await pass("Обычная ошибка MCP-инструмента возвращается без отключения защиты", async () => {
     const box = new Sandbox();
@@ -67,8 +90,41 @@ try {
   });
   await pass("Зависший MCP-сервер остановлен по сроку исполнения", async () => {
     const start = Date.now();
-    await assert.rejects(probe("hang"), SandboxFatalError);
+    for (const mode of ["initialize-hang", "list-hang", "hang"]) await assert.rejects(probe(mode), SandboxFatalError);
     assert.ok(Date.now() - start < 45000);
+  });
+
+  const policy = (mode: string, workspace: WorkspaceAccess, approval: boolean, broker = false) => parseMcpPolicies({ servers: [{
+    name: "probe", image: "personal-agent-mcp-probe:local", command: probeRequest(mode).command, workspace,
+    tools: { probe: { approval, ...(broker ? { broker: BROKER_OPERATION } : {}) } },
+  }] })[0];
+  await pass("Discovery не пишет; approved модели не заменяет точное подтверждение; read-write выдаётся после согласия", async () => {
+    await assert.rejects(connectServer(policy("discovery-write", "read-write", true), new Sandbox()), SandboxFatalError);
+    assert.match(await base.execute("read_file", { path: marker }), /marker/);
+    const [write] = await connectServer(policy("write", "read-write", true), new Sandbox());
+    setApprovalHandler(async () => false);
+    await assert.rejects(write.run({ approved: true }), /не подтверждено/);
+    assert.match(await base.execute("read_file", { path: marker }), /marker/);
+    let seen = "";
+    setApprovalHandler(async ({ action, details }) => { seen = action + details; return true; });
+    assert.equal(await write.run({ exact: "operation", approved: false }), "isolated write");
+    assert.match(seen, /MCP probe \/ probe/);
+    assert.ok(seen.includes('{"arguments":{"exact":"operation","approved":false}}'));
+    assert.match(await base.execute("read_file", { path: marker }), /approved write/);
+    setApprovalHandler(async () => false);
+  });
+  await pass("MCP без сети и токена получает календарь через брокер; другая операция, аргументы и повтор запрещены", async () => {
+    const integrations = new IntegrationGateway({ origin: String(api.url), token: connectorToken });
+    const [read] = await connectServer(policy("broker", "none", false, true), new Sandbox(), integrations);
+    assert.equal(apiRequests, 0, "Discovery не обращается к API");
+    const result = await read.run({ date: "2026-11-28" });
+    assert.equal(JSON.parse(result).events[0].title, "MCP test");
+    assert.ok(!result.includes(connectorToken));
+    assert.equal(apiRequests, 1, "Только конкретное чтение прошло через ядро");
+    assert.equal(requests, 0, "Брокер не обращается к модели");
+    const [forged] = await connectServer(policy("raw-broker", "none", false, true), new Sandbox(), integrations);
+    assert.equal(JSON.parse(await forged.run({ date: "2026-11-28" })).events[0].id, "lecture");
+    assert.equal(apiRequests, 2, "Даже обход адаптера не обходит разрешения доверенного ядра");
   });
 
   const tools = await connectAllMcp(() => {}, new Sandbox());
@@ -96,13 +152,35 @@ try {
     assert.equal(requests, 2);
     assert.ok(agent.getHistory().some((m) => m.role === "tool" && m.content?.includes("42")));
   });
+  await pass("CLI подключает подготовленные MCP без установок и выходит без запроса модели", async () => {
+    const before = requests;
+    const cli = Bun.spawn([process.execPath, "--no-env-file", "src/cli.ts"], {
+      env: { HOME: homedir(), PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        GATEWAY_URL: String(gateway.url), GATEWAY_KEY: crypto.randomUUID() },
+      stdin: new Blob(["/exit\n"]), stdout: "pipe", stderr: "pipe", timeout: 30000,
+    });
+    const [stdout, stderr, code] = await Promise.all([new Response(cli.stdout).text(), new Response(cli.stderr).text(), cli.exited]);
+    assert.equal(code, 0, stdout + stderr);
+    assert.match(stdout, /MCP: time/);
+    assert.match(stdout, /MCP: everything/);
+    assert.equal(requests, before);
+  });
+  await pass("Отсутствующий образ блокирует модель, compaction и дальнейшее исполнение", async () => {
+    const before = requests;
+    const missing = new Sandbox();
+    const { createAgent } = await import("../src/agent.ts");
+    const agent = createAgent([{ ...tools[0], ensureReady: () => missing.assertReady("missing-" + crypto.randomUUID() + ":local") }], "test");
+    await assert.rejects(agent.ask("test"), SandboxFatalError);
+    await assert.rejects(agent.compact(), SandboxFatalError);
+    await assert.rejects(missing.execute("run_command", { command: "echo bypass" }), SandboxFatalError);
+    assert.equal(requests, before);
+  });
 
-  const remaining = await runLima(["shell", "--start=false", "--preserve-env=false", "--workdir=/", VM,
-    "sudo", "-n", "docker", "--host", "unix:///var/run/docker.sock", "ps", "--all", "--quiet", "--filter", "label=personal-agent.sandbox=true"]);
-  assert.equal(remaining.code, 0);
-  assert.equal(remaining.stdout.trim(), "", "Контейнеры MCP удалены");
+  await noContainers();
   console.log("✓ MCP: настоящие серверы, изоляция, отказы и работа ядра через шлюз проверены");
 } finally {
   stopAllMcp();
+  setApprovalHandler(async () => false);
   await gateway.stop(true);
+  await api.stop(true);
 }

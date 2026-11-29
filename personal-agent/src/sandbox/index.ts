@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { SandboxFatalError } from "../security.ts";
+import type { BrokerGrant } from "../integrations/gateway.ts";
 
 export const VM = "agent-sandbox";
 export const IMAGE = "python:3.13-alpine";
@@ -13,10 +14,11 @@ export type McpRequest = { command: readonly string[]; allowedTools: readonly st
 export const limits = Object.freeze({ memory: "128m", cpus: "0.5", pids: 32, seconds: 30, output: 65536, file: 16 * 1024 * 1024 });
 
 export type Result = { code: number; stdout: string; stderr: string; timedOut?: boolean; overflow?: boolean };
-export type Transport = (args: string[], input?: string, timeoutMs?: number, maxOutput?: number) => Promise<Result>;
+export type Exchange = (request: unknown) => Promise<object>;
+export type Transport = (args: string[], input?: string, timeoutMs?: number, maxOutput?: number, exchange?: Exchange) => Promise<Result>;
 
 // Только доверенный транспорт Lima на хосте. Ни shell, ни env приложения не наследуются.
-export const runLima: Transport = (args, input = "", timeoutMs = 10000, maxOutput = limits.output) => new Promise((resolve, reject) => {
+export const runLima: Transport = (args, input = "", timeoutMs = 10000, maxOutput = limits.output, exchange) => new Promise((resolve, reject) => {
   const program = spawn("limactl", ["--tty=false", ...args], {
     shell: false,
     detached: process.platform !== "win32",
@@ -26,6 +28,9 @@ export const runLima: Transport = (args, input = "", timeoutMs = 10000, maxOutpu
   });
   const out: Buffer[] = [], err: Buffer[] = [];
   let size = 0, timedOut = false, overflow = false;
+  let pending = Buffer.alloc(0), sequence = 0, finished = false, closed = false;
+  let protocolError = false;
+  let frames = Promise.resolve();
   const kill = () => {
     try {
       if (process.platform !== "win32" && program.pid) process.kill(-program.pid, "SIGKILL");
@@ -39,15 +44,52 @@ export const runLima: Transport = (args, input = "", timeoutMs = 10000, maxOutpu
     size += chunk.length;
     if (size > maxOutput) { overflow = true; kill(); }
   };
-  program.stdout.on("data", (chunk: Buffer) => collect(out, chunk));
+  program.stdout.on("data", (chunk: Buffer) => {
+    if (!exchange) { collect(out, chunk); return; }
+    size += chunk.length;
+    if (size > maxOutput) { overflow = true; kill(); return; }
+    pending = Buffer.concat([pending, chunk]);
+    let newline: number;
+    while ((newline = pending.indexOf(10)) !== -1) {
+      const line = pending.subarray(0, newline);
+      pending = pending.subarray(newline + 1);
+      frames = frames.then(async () => {
+        if (closed || protocolError || timedOut || overflow) return;
+        const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(line));
+        if (finished || !value || typeof value !== "object" || Array.isArray(value)) throw new Error();
+        if (Object.hasOwn(value, "broker")) {
+          if (Object.keys(value).length !== 2 || !Number.isSafeInteger(value.id) || value.id !== ++sequence || sequence > 4) throw new Error();
+          let reply: object;
+          try { reply = { id: value.id, result: await exchange(value.broker) }; }
+          catch { reply = { id: value.id, error: "Broker request denied or unavailable" }; }
+          const serialized = JSON.stringify(reply) + "\n";
+          if (Buffer.byteLength(serialized) > 32768) throw new Error();
+          if (!closed && !timedOut && !overflow) program.stdin.write(serialized);
+        } else {
+          if (Object.keys(value).length !== 1 || !(Object.hasOwn(value, "result") || typeof value.error === "string")) throw new Error();
+          out.push(line);
+          finished = true;
+          program.stdin.end();
+        }
+      }).catch(() => { protocolError = true; kill(); });
+    }
+  });
   program.stderr.on("data", (chunk: Buffer) => collect(err, chunk));
   program.stdin.on("error", () => {}); // EPIPE после досрочной остановки контейнера
   program.on("error", () => { clearTimeout(timer); reject(new SandboxFatalError("Lima недоступна. Исполнение остановлено.")); });
-  program.on("close", (code) => {
+  program.on("close", async (code) => {
+    // Все уже полученные фреймы должны быть обработаны до проверки завершения.
+    await frames;
+    closed = true;
     clearTimeout(timer);
+    if (exchange && (protocolError || pending.length || !finished)) {
+      reject(new SandboxFatalError("Некорректный канал управления MCP. Исполнение остановлено."));
+      return;
+    }
     resolve({ code: code ?? 137, stdout: Buffer.concat(out).toString(), stderr: Buffer.concat(err).toString(), timedOut, overflow });
   });
-  program.stdin.end(input);
+  if (exchange) program.stdin.write(input + "\n");
+  else program.stdin.end(input);
 });
 
 const vmArgs = (...command: string[]) => ["shell", "--start=false", "--preserve-env=false", "--workdir=/", VM, ...command];
@@ -147,24 +189,30 @@ export class Sandbox {
     return response;
   }
 
-  async mcp(image: string, request: McpRequest, workspace: WorkspaceAccess = "none"): Promise<unknown> {
+  async mcp(image: string, request: McpRequest, workspace: WorkspaceAccess = "none", broker?: BrokerGrant): Promise<unknown> {
     if (this.failure) throw this.failure;
     if (!["none", "read-only", "read-write"].includes(workspace)) throw new Error("Некорректное разрешение рабочей папки");
-    const input = JSON.stringify(request);
+    if (request.action === "list" && (workspace === "read-write" || broker)) this.halt("MCP discovery не получает запись или брокер.");
+    const input = JSON.stringify({ ...request, brokerOperation: broker?.operation });
     if (Buffer.byteLength(input) > 65536) throw new Error("Слишком большой запрос MCP");
-    return this.parseResponse(await this.runContainer(image, input, limits.seconds, "mcp", workspace));
+    const exchange: Exchange = async (value) => {
+      if (!broker || request.action !== "call") throw new Error("Брокер запрещён");
+      return broker.exchange(value);
+    };
+    return this.parseResponse(await this.runContainer(image, input, limits.seconds, "mcp", workspace, exchange));
   }
 
   private parseResponse(result: Result): unknown {
     if (result.code !== 0) this.halt("Адаптер песочницы аварийно завершился.");
     let response;
     try { response = JSON.parse(result.stdout); } catch { this.halt("Некорректный ответ адаптера песочницы."); }
-    if (typeof response?.error === "string") throw new ToolInputError(response.error);
-    if (!response || !Object.hasOwn(response, "result")) this.halt("Некорректный ответ адаптера песочницы.");
+    if (!response || Array.isArray(response) || Object.keys(response).length !== 1) this.halt("Некорректный ответ адаптера песочницы.");
+    if (typeof response.error === "string") throw new ToolInputError(response.error);
+    if (!Object.hasOwn(response, "result")) this.halt("Некорректный ответ адаптера песочницы.");
     return response.result;
   }
 
-  private async runContainer(imageReference: string, input: string, seconds: number, adapter: "files" | "mcp", workspace: WorkspaceAccess): Promise<Result> {
+  private async runContainer(imageReference: string, input: string, seconds: number, adapter: "files" | "mcp", workspace: WorkspaceAccess, exchange?: Exchange): Promise<Result> {
     if (this.failure) throw this.failure;
     if (this.busy) this.halt("Параллельное исполнение в одной песочнице запрещено.");
     this.busy = true;
@@ -173,7 +221,7 @@ export class Sandbox {
     try {
       const image = await this.assertReady(imageReference);
       started = true;
-      const result = await this.transport(vmArgs("sh", "-c", watchdog, "watchdog", name, String(seconds), ...containerArgs(name, image, seconds, { adapter, workspace })), input, (seconds + 10) * 1000);
+      const result = await this.transport(vmArgs("sh", "-c", watchdog, "watchdog", name, String(seconds), ...containerArgs(name, image, seconds, { adapter, workspace })), input, (seconds + 10) * 1000, limits.output, exchange);
       if (result.timedOut || result.overflow || result.code >= 124) {
         this.halt("Исполнение остановлено: превышен лимит ресурсов/времени/вывода или контейнер недоступен (код " + result.code + ").");
       }

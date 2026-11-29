@@ -6,6 +6,7 @@ export type Tool = {
   description: string;                   // объяснение для модели, что он делает
   parameters: object;                    // какие данные модель должна передать
   run: (args: any) => Promise<string>;   // что делаем на самом деле
+  ensureReady?: () => Promise<unknown>; // наличие закреплённого образа до обращения к модели
 };
 
 // Только логический путь контейнера. openat/dir_fd + O_NOFOLLOW в адаптере

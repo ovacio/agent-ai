@@ -1,5 +1,6 @@
-FROM node:24-alpine AS builder
-COPY --from=oven/bun:1.4.5-alpine /usr/local/bin/bun /usr/local/bin/bun
+FROM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18 AS bun
+FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS builder
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 WORKDIR /opt/mcp
 ENV BUN_CONFIG_MAX_HTTP_REQUESTS=4
 COPY package.json bun.lock ./
@@ -18,8 +19,8 @@ WORKDIR /production
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --ignore-scripts --production
 
-FROM node:24-alpine
-RUN apk add --no-cache python3 && mkdir /workspace
+FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
+RUN apt-get update && apt-get install --no-install-recommends -y python3 && mkdir /workspace
 WORKDIR /opt/mcp
 COPY --from=production-deps /production/node_modules ./node_modules
 COPY --from=builder /opt/mcp/package.json ./package.json
