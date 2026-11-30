@@ -81,4 +81,31 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
     assert.equal(await t.input.nextMessage(), undefined);
   } finally { t.input.close(); }
 }
+// Напоминание сохраняет набранный вопрос и не попадает в подтверждение.
+{
+  const t = terminal();
+  try {
+    assert.equal(t.input.canShowNotification, false);
+    const question = t.input.nextMessage();
+    t.source.write("мой черновик");
+    assert.equal(t.input.canShowNotification, true);
+    t.input.showNotification("Пора проверить календарь");
+    t.source.write("\r");
+    assert.equal(await question, "мой черновик");
+    assert.ok(t.shown().includes("Пора проверить календарь"));
+
+    const approval = t.input.confirm();
+    assert.equal(t.input.canShowNotification, false);
+    t.input.showNotification("Скрыто во время подтверждения");
+    assert.ok(!t.shown().includes("Скрыто во время подтверждения"));
+    t.source.write("да\r");
+    assert.equal(await approval, true);
+
+    const pasted = t.input.nextMessage();
+    t.source.write("\x1b[200~несколько\nстрок");
+    assert.equal(t.input.canShowNotification, false);
+    t.source.write("\x1b[201~\r");
+    assert.equal(await pasted, "несколько\nстрок");
+  } finally { t.input.close(); }
+}
 console.log("✓ CLI: многострочная вставка, /paste, один prompt, свежее подтверждение и отказ при EOF/пайпе");

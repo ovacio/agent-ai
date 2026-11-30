@@ -5,6 +5,7 @@
 Пошаговая проверка и объяснение для защиты: [инструкция](notes/llm-gateway-guide.md).
 Одна метрика для дашборда — [токены за час по маршрутам](gateway/tokens-per-hour.sql).
 Готовый дашборд Grafana и объяснение MCP, ВМ, Bun и pgAdmin: [инструкция](notes/architecture-and-dashboard.md).
+Личный Google Calendar: чтение, создание, изменение и удаление событий с подтверждением, уведомления Google и напоминания в CLI — [подключение, проверки и объяснение](notes/google-calendar-guide.md).
 
 ```text
 Приложение → LiteLLM на localhost:4000 → GigaChat API (диалог, сжатие)
