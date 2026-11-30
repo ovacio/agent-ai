@@ -6,6 +6,7 @@ import { SandboxFatalError, setApprovalHandler } from "../src/security.ts";
 
 const token = crypto.randomUUID();
 let requests = 0, mode = "normal";
+let received: (() => void) | undefined;
 let proxyRequests = 0;
 const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { proxyRequests++; return new Response("proxy forbidden", { status: 502 }); } });
 const proxyKeys = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"];
@@ -13,6 +14,7 @@ const previousProxyEnv = proxyKeys.map((key) => [key, process.env[key]] as const
 for (const key of proxyKeys) process.env[key] = key.toLowerCase() === "no_proxy" ? "" : String(proxy.url);
 const api = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
   requests++;
+  received?.();
   assert.equal(request.method, "GET");
   assert.equal(new URL(request.url).pathname, "/calendar/events");
   assert.equal(new URL(request.url).search, "?date=2026-11-28");
@@ -48,6 +50,21 @@ try {
       error instanceof Error && !error.message.includes(token));
     assert.equal(requests, count + 1, "Redirect не выполняется");
   }
+  const cancelled = new AbortController();
+  cancelled.abort();
+  const beforeCancelled = requests;
+  await assert.rejects(gateway.grant(BROKER_OPERATION, valid.arguments).exchange(valid, cancelled.signal));
+  assert.equal(requests, beforeCancelled, "Отозванное разрешение не вызывает HTTP");
+  mode = "slow";
+  const controller = new AbortController();
+  const arrived = new Promise<void>((resolve) => { received = resolve; });
+  const pending = gateway.grant(BROKER_OPERATION, valid.arguments).exchange(valid, controller.signal);
+  await arrived;
+  const abortedAt = Date.now();
+  controller.abort();
+  await assert.rejects(pending);
+  assert.ok(Date.now() - abortedAt < 1000, "Закрытие MCP отменяет HTTP без ожидания двухсекундного лимита коннектора");
+  received = undefined;
   for (const args of [{ date: "2026-02-30" }, { date: "bad" }, {}, { date: "2026-11-28", url: "http://example.com" }]) {
     assert.throws(() => gateway.grant(BROKER_OPERATION, args));
   }
@@ -68,6 +85,7 @@ try {
   const tools = await connectServer(policy, backend, gateway);
   mode = "normal";
   setApprovalHandler(async () => false);
+  received = undefined;
   await assert.rejects(tools[0].run(valid.arguments), /не подтверждено/);
   await assert.rejects(tools[0].run({ ...valid.arguments, approved: true }));
   assert.equal(grants, 0);
