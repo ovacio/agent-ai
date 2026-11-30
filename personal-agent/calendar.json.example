@@ -1,0 +1,5 @@
+{
+  "provider": "google",
+  "calendarId": "primary",
+  "timeZone": "Asia/Tomsk"
+}
