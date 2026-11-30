@@ -1,6 +1,6 @@
 // Окно терминала, через которое вы общаетесь с агентом.
 
-import { createTerminalInput } from "./terminal-input.ts";
+import { CliInput } from "./cli-input.ts";
 import { createAgent } from "./agent.ts";
 import { openMemory } from "./memory.ts";
 import { tools } from "./tools/index.ts";
@@ -92,7 +92,7 @@ const banner = [
   "папка: " + config.workspace,
   "песочница: отдельная ВМ agent-sandbox · сеть отключена · UID 10001",
   "/skills — навыки · /reset — заново · /exit — выйти",
-  "/paste … /end — многострочный ввод",
+  "Вставка: Enter отправляет весь текст · /paste … /send — многострочный ввод",
 ];
 
 process.stdout.write("\x1b[2J\x1b[3J\x1b[H");
@@ -120,55 +120,52 @@ for (const message of mcpMessages) {
 
 console.log("");
 
-const input = createTerminalInput();
+const input = new CliInput(process.stdin, process.stdout, Boolean(process.stdin.isTTY && process.stdout.isTTY));
 setApprovalHandler(async ({ action, details }) => {
   // Пайп, CI и ответ модели не могут одобрять опасные действия.
   if (!process.stdin.isTTY || !process.stdout.isTTY) return false;
   const preview = details.replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
     (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
   console.log(orange("Подтверждение: " + action) + "\n" + preview);
-  return input.approve("Введите «да» для этого действия, любой другой ответ — отказ › ");
+  return input.confirm();
 });
-process.stdout.write("вы › ");
 
-while (true) {
-  const line = await input.question();
-  if (line === undefined) break;
-  const text = line.trim();
+try {
+  while (true) {
+    const line = await input.nextMessage();
+    if (line === undefined) break;
+    const text = line.trim();
 
-  if (text === "/skills") {
-    const skills = await findSkills();
-    const skillsNames = skills.map((skill) => skill.name);
-    console.log(orange(skillsNames.join("\n")) || gray("Навыков нет"));
-    process.stdout.write("вы › ");
-    continue;
-  }
+    if (!input.literalMessage && text === "/skills") {
+      const skills = await findSkills();
+      const skillsNames = skills.map((skill) => skill.name);
+      console.log(orange(skillsNames.join("\n")) || gray("Навыков нет"));
+      continue;
+    }
 
-  if (text === "/exit") break;
+    if (!input.literalMessage && text === "/exit") break;
 
-  if (text !== "") {
-    try {
-      if (text === "/reset") {
-        agent.reset();
-        console.log(gray("Начат новый диалог. Долговременная память сохранена.\n"));
-        process.stdout.write("вы › ");
-        continue;
-      }
-      const answer = await agent.ask(text);
-      console.log("\n" + cyan("агент › ") + terminalText(answer) + "\n");
-    } catch (error) {
-      console.log(red("Ошибка: " + (error as Error).message) + "\n");
-      if (error instanceof SandboxFatalError) {
-        process.exitCode = 1;
-        break;
+    if (text !== "") {
+      try {
+        if (!input.literalMessage && text === "/reset") {
+          agent.reset();
+          console.log(gray("Начат новый диалог. Долговременная память сохранена.\n"));
+          continue;
+        }
+        const answer = await agent.ask(text);
+        console.log("\n" + cyan("агент › ") + terminalText(answer) + "\n");
+      } catch (error) {
+        console.log(red("Ошибка: " + (error as Error).message) + "\n");
+        if (error instanceof SandboxFatalError) {
+          process.exitCode = 1;
+          break;
+        }
       }
     }
   }
-
-  process.stdout.write("вы › ");
+} finally {
+  input.close();
+  memory.close();
+  stopAllMcp();
 }
-
-input.close();
-memory.close();
-stopAllMcp();
 console.log(gray("Пока!"));

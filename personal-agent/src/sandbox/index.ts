@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { SandboxFatalError } from "../security.ts";
@@ -13,13 +13,31 @@ export type WorkspaceAccess = "none" | "read-only" | "read-write";
 export type McpRequest = { command: readonly string[]; allowedTools: readonly string[]; action: "list" | "call"; tool?: string; arguments?: object };
 export const limits = Object.freeze({ memory: "128m", cpus: "0.5", pids: 32, seconds: 30, output: 65536, file: 16 * 1024 * 1024 });
 
+export type SpawnLima = (args: string[], options: SpawnOptionsWithoutStdio & { stdio: ["pipe", "pipe", "pipe"] }) => ChildProcessWithoutNullStreams;
+
 export type Result = { code: number; stdout: string; stderr: string; timedOut?: boolean; overflow?: boolean };
-export type Exchange = (request: unknown) => Promise<object>;
+export type Exchange = (request: unknown, signal: AbortSignal) => Promise<object>;
 export type Transport = (args: string[], input?: string, timeoutMs?: number, maxOutput?: number, exchange?: Exchange) => Promise<Result>;
 
+// Ожидание прекращается, даже если коннектор проигнорировал AbortSignal.
+// Сам сигнал отзывает право и отменяет HTTP-запрос исправного коннектора.
+function exchangeUntilAbort(exchange: Exchange, request: unknown, signal: AbortSignal): Promise<object> {
+  return new Promise((resolve, reject) => {
+    const aborted = () => reject(new SandboxFatalError("Канал MCP закрыт или истекло время ожидания."));
+    if (signal.aborted) { aborted(); return; }
+    signal.addEventListener("abort", aborted, { once: true });
+    Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return exchange(request, signal);
+    }).then(resolve, reject).finally(() => signal.removeEventListener("abort", aborted));
+  });
+}
+
 // Только доверенный транспорт Lima на хосте. Ни shell, ни env приложения не наследуются.
-export const runLima: Transport = (args, input = "", timeoutMs = 10000, maxOutput = limits.output, exchange) => new Promise((resolve, reject) => {
-  const program = spawn("limactl", ["--tty=false", ...args], {
+export const createLimaTransport = (
+  startProcess: SpawnLima = (args, options) => spawn("limactl", args, options),
+): Transport => (args, input = "", timeoutMs = 10000, maxOutput = limits.output, exchange) => new Promise((resolve, reject) => {
+  const program = startProcess(["--tty=false", ...args], {
     shell: false,
     detached: process.platform !== "win32",
     cwd: "/",
@@ -31,11 +49,17 @@ export const runLima: Transport = (args, input = "", timeoutMs = 10000, maxOutpu
   let pending = Buffer.alloc(0), sequence = 0, finished = false, closed = false;
   let protocolError = false;
   let frames = Promise.resolve();
+  const controller = new AbortController();
   const kill = () => {
+    controller.abort();
+    if (closed) return;
     try {
       if (process.platform !== "win32" && program.pid) process.kill(-program.pid, "SIGKILL");
       else program.kill("SIGKILL");
     } catch { program.kill("SIGKILL"); }
+    program.stdin.destroy();
+    program.stdout.destroy();
+    program.stderr.destroy();
   };
   const timer = setTimeout(() => { timedOut = true; kill(); }, timeoutMs);
   const collect = (target: Buffer[], chunk: Buffer) => {
@@ -54,14 +78,16 @@ export const runLima: Transport = (args, input = "", timeoutMs = 10000, maxOutpu
       const line = pending.subarray(0, newline);
       pending = pending.subarray(newline + 1);
       frames = frames.then(async () => {
-        if (closed || protocolError || timedOut || overflow) return;
+        if (protocolError || timedOut || overflow) return;
         const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(line));
         if (finished || !value || typeof value !== "object" || Array.isArray(value)) throw new Error();
         if (Object.hasOwn(value, "broker")) {
+          if (closed) throw new Error("Запрос брокеру после закрытия канала");
           if (Object.keys(value).length !== 2 || !Number.isSafeInteger(value.id) || value.id !== ++sequence || sequence > 4) throw new Error();
           let reply: object;
-          try { reply = { id: value.id, result: await exchange(value.broker) }; }
+          try { reply = { id: value.id, result: await exchangeUntilAbort(exchange, value.broker, controller.signal) }; }
           catch { reply = { id: value.id, error: "Broker request denied or unavailable" }; }
+          if (controller.signal.aborted) throw new Error("Запрос брокеру отменён");
           const serialized = JSON.stringify(reply) + "\n";
           if (Buffer.byteLength(serialized) > 32768) throw new Error();
           if (!closed && !timedOut && !overflow) program.stdin.write(serialized);
@@ -69,19 +95,21 @@ export const runLima: Transport = (args, input = "", timeoutMs = 10000, maxOutpu
           if (Object.keys(value).length !== 1 || !(Object.hasOwn(value, "result") || typeof value.error === "string")) throw new Error();
           out.push(line);
           finished = true;
-          program.stdin.end();
+          if (!closed) program.stdin.end();
         }
       }).catch(() => { protocolError = true; kill(); });
     }
   });
   program.stderr.on("data", (chunk: Buffer) => collect(err, chunk));
   program.stdin.on("error", () => {}); // EPIPE после досрочной остановки контейнера
-  program.on("error", () => { clearTimeout(timer); reject(new SandboxFatalError("Lima недоступна. Исполнение остановлено.")); });
+  program.on("error", () => { closed = true; controller.abort(); clearTimeout(timer); reject(new SandboxFatalError("Lima недоступна. Исполнение остановлено.")); });
   program.on("close", async (code) => {
-    // Все уже полученные фреймы должны быть обработаны до проверки завершения.
-    await frames;
+    // После закрытия процесса новые/отложенные запросы больше не исполняются.
+    // Сначала отзываем права, затем ждём уже ограниченные этим сигналом фреймы.
     closed = true;
     clearTimeout(timer);
+    controller.abort();
+    await frames;
     if (exchange && (protocolError || pending.length || !finished)) {
       reject(new SandboxFatalError("Некорректный канал управления MCP. Исполнение остановлено."));
       return;
@@ -91,6 +119,8 @@ export const runLima: Transport = (args, input = "", timeoutMs = 10000, maxOutpu
   if (exchange) program.stdin.write(input + "\n");
   else program.stdin.end(input);
 });
+
+export const runLima = createLimaTransport();
 
 const vmArgs = (...command: string[]) => ["shell", "--start=false", "--preserve-env=false", "--workdir=/", VM, ...command];
 const dockerArgs = (...args: string[]) => vmArgs("sudo", "-n", "docker", "--host", "unix:///var/run/docker.sock", ...args);
@@ -195,9 +225,9 @@ export class Sandbox {
     if (request.action === "list" && (workspace === "read-write" || broker)) this.halt("MCP discovery не получает запись или брокер.");
     const input = JSON.stringify({ ...request, brokerOperation: broker?.operation });
     if (Buffer.byteLength(input) > 65536) throw new Error("Слишком большой запрос MCP");
-    const exchange: Exchange = async (value) => {
+    const exchange: Exchange = async (value, signal) => {
       if (!broker || request.action !== "call") throw new Error("Брокер запрещён");
-      return broker.exchange(value);
+      return broker.exchange(value, signal);
     };
     return this.parseResponse(await this.runContainer(image, input, limits.seconds, "mcp", workspace, exchange));
   }
