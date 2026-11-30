@@ -19,6 +19,9 @@ const server = Bun.serve({
   async fetch(request) {
     assert.equal(request.headers.get("authorization"), "Bearer " + process.env.GATEWAY_KEY);
     const body = await request.json();
+    if (new URL(request.url).pathname.endsWith("/embeddings")) {
+      assert.equal(body.encoding_format, undefined, "GigaChat отклоняет encoding_format");
+    }
     requests.push({ path: new URL(request.url).pathname, model: body.model });
     if (stall) await Bun.sleep(100);
     return reply();

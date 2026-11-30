@@ -14,6 +14,11 @@ const server = Bun.serve({
   async fetch(request) {
     requests++;
     const body = await request.json();
+    if (mode === "repeat-edit") {
+      return Response.json({ choices: [{ message: { role: "assistant", content: null,
+        tool_calls: [call("repeat-" + requests, "edit_file", '{"path":"note.md","old_text":"- ","new_text":"- дело"}')] } }],
+        usage: { total_tokens: 15 } });
+    }
     const message = body.messages.at(-1).role === "user"
       ? { role: "assistant", content: null, tool_calls: mode === "fatal"
         ? [call("f", "fatal"), call("s", "ok")]
@@ -66,6 +71,16 @@ try {
   await assert.rejects(missingImage.ask("MCP"), SandboxFatalError);
   await assert.rejects(missingImage.compact(), SandboxFatalError);
   assert.equal(requests, beforeMissingImage, "Без образа MCP запрещены диалог и compaction");
+  mode = "repeat-edit";
+  let edits = 0;
+  const looping = createAgent([makeTool("edit_file", async () => {
+    edits++;
+    throw new Error("old_text найден два раза");
+  })], "test", () => {}, ready);
+  const response = await looping.ask("Исправь заметку");
+  assert.match(response, /повторяется неудачная замена/);
+  assert.equal(edits, 1, "Повтор одинаковой неудачной замены останавливается до подтверждения");
+  assert.equal(looping.getHistory().at(-1)?.content, response);
   console.log("✓ Цикл ядра, ошибки инструментов и остановка при сбое песочницы");
 } finally {
   await server.stop(true);

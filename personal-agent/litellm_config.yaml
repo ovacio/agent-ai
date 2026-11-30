@@ -22,9 +22,9 @@ model_list:
       output_cost_per_token: 0
   - model_name: embeddings
     litellm_params:
-      model: os.environ/EMBEDDING_MODEL
-      api_key: os.environ/GIGACHAT_CREDENTIALS
-      ssl_verify: os.environ/GIGACHAT_CA_FILE
+      model: openai/local-multilingual-minilm-faf4aa42-v1
+      api_base: http://embeddings:8080/v1
+      api_key: local-only
       input_cost_per_token: 0
       output_cost_per_token: 0
     model_info:

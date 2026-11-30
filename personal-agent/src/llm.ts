@@ -98,13 +98,13 @@ export const askModel = async (messages: Message[], tools: any[], model = config
   return { message: message as Message, tokens: totalTokens(data), promptTokens: data.usage?.prompt_tokens ?? 0 };
 };
 
-// Единый путь для будущей векторной памяти. Внешний API/ключ провайдера
+// Единый путь для векторной памяти. Внешний API/ключ провайдера
 // вызывающий код не получает; никаких прямых запросов при отказе шлюза.
 export const embedTexts = async (input: readonly string[], model = config.embeddingModel) => {
   if (!Array.isArray(input) || !input.length || input.length > 64 ||
       !input.every((text) => typeof text === "string" && text.trim().length > 0) ||
       Buffer.byteLength(JSON.stringify(input)) > 65536) throw new Error("Некорректный пакет текстов для эмбеддингов.");
-  const data = await gatewayRequest("embeddings", { model, input, encoding_format: "float" });
+  const data = await gatewayRequest("embeddings", { model, input });
   if (!Array.isArray(data?.data) || data.data.length !== input.length) throw new Error("Шлюз LiteLLM вернул некорректные эмбеддинги.");
   const vectors: number[][] = new Array(input.length);
   for (const item of data.data) {

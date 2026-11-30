@@ -2,6 +2,7 @@
 
 import { CliInput } from "./cli-input.ts";
 import { createAgent } from "./agent.ts";
+import { openMemory } from "./memory.ts";
 import { tools } from "./tools/index.ts";
 import { shellName } from "./tools/shell.ts";
 import { config } from "./config.ts";
@@ -62,8 +63,18 @@ ${agentsText ? "Инструкции проекта из AGENTS.md:\n" + agentsT
 Доступные навыки. Если задача подходит под навык, сначала вызови load_skill с его именем и делай по инструкции:
 ${skillsText}`;
 
-const agent = createAgent([...tools, ...mcpTools], systemPrompt, (text) =>
-  console.log(gray("  " + text)),
+let memory;
+try {
+  memory = openMemory(join(import.meta.dir, "..", ".agent-memory", "dialogue.sqlite"));
+} catch (error) {
+  console.error(red("Не удалось открыть память: " + (error as Error).message));
+  stopAllMcp();
+  process.exit(1);
+}
+
+const agent = createAgent(
+  [...tools, ...mcpTools], systemPrompt, (text) => console.log(gray("  " + text)),
+  undefined, memory,
 );
 
 const banner = [
@@ -134,11 +145,13 @@ try {
 
     if (!input.literalMessage && text === "/exit") break;
 
-    if (!input.literalMessage && text === "/reset") {
-      agent.reset();
-      console.log(gray("Диалог очищен.\n"));
-    } else if (text !== "") {
+    if (text !== "") {
       try {
+        if (!input.literalMessage && text === "/reset") {
+          agent.reset();
+          console.log(gray("Начат новый диалог. Долговременная память сохранена.\n"));
+          continue;
+        }
         const answer = await agent.ask(text);
         console.log("\n" + cyan("агент › ") + terminalText(answer) + "\n");
       } catch (error) {
@@ -152,6 +165,7 @@ try {
   }
 } finally {
   input.close();
+  memory.close();
   stopAllMcp();
 }
 console.log(gray("Пока!"));

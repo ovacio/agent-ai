@@ -12,6 +12,13 @@ import { config } from "./config.ts";
 // По этой строке пересказ отделяется от исходной инструкции
 const SUMMARY_TITLE = "\n\nКраткое содержание предыдущего разговора:\n";
 
+export function restoreSystemPrompt(history: Message[], systemPrompt: string): Message[] {
+  const savedPrompt = history[0]?.content ?? "";
+  const summaryStart = savedPrompt.indexOf(SUMMARY_TITLE);
+  const summary = summaryStart < 0 ? "" : savedPrompt.slice(summaryStart);
+  return [{ role: "system", content: systemPrompt + summary }, ...history.slice(1)];
+}
+
 // Превратить одно сообщение в строчку текста для пересказа
 const messageToText = (message: Message): string => {
   if (message.role === "user") {
@@ -34,7 +41,10 @@ const messageToText = (message: Message): string => {
 };
 
 // Сжать историю. Возвращает новую, более короткую историю.
-export const compactHistory = async (history: Message[]): Promise<Message[]> => {
+export const compactHistory = async (
+  history: Message[],
+  onTokens = (tokens: number) => {},
+): Promise<Message[]> => {
   // 1. Где заканчивается старая часть.
   //    Последние keepMessages сообщений не трогаем.
   let cut = history.length - config.keepMessages;
@@ -60,7 +70,7 @@ export const compactHistory = async (history: Message[]): Promise<Message[]> => 
     oldPart.map(messageToText).join("\n");
 
   // 4. Просим модель пересказать (без инструментов, дешёвой моделью)
-  const { message } = await askModel(
+  const { message, tokens } = await askModel(
     [
       {
         role: "system",
@@ -74,6 +84,8 @@ export const compactHistory = async (history: Message[]): Promise<Message[]> => 
     [],
     config.compactModel,
   );
+
+  onTokens(tokens);
 
   // 5. Новая история: инструкция с пересказом + свежая часть
   return [
