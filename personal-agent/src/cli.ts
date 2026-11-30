@@ -1,7 +1,8 @@
 // Окно терминала, через которое вы общаетесь с агентом.
 
-import { createInterface } from "node:readline";
+import { createTerminalInput } from "./terminal-input.ts";
 import { createAgent } from "./agent.ts";
+import { openMemory } from "./memory.ts";
 import { tools } from "./tools/index.ts";
 import { shellName } from "./tools/shell.ts";
 import { config } from "./config.ts";
@@ -62,8 +63,18 @@ ${agentsText ? "Инструкции проекта из AGENTS.md:\n" + agentsT
 Доступные навыки. Если задача подходит под навык, сначала вызови load_skill с его именем и делай по инструкции:
 ${skillsText}`;
 
-const agent = createAgent([...tools, ...mcpTools], systemPrompt, (text) =>
-  console.log(gray("  " + text)),
+let memory;
+try {
+  memory = openMemory(join(import.meta.dir, "..", ".agent-memory", "dialogue.sqlite"));
+} catch (error) {
+  console.error(red("Не удалось открыть память: " + (error as Error).message));
+  stopAllMcp();
+  process.exit(1);
+}
+
+const agent = createAgent(
+  [...tools, ...mcpTools], systemPrompt, (text) => console.log(gray("  " + text)),
+  undefined, memory,
 );
 
 const banner = [
@@ -81,6 +92,7 @@ const banner = [
   "папка: " + config.workspace,
   "песочница: отдельная ВМ agent-sandbox · сеть отключена · UID 10001",
   "/skills — навыки · /reset — заново · /exit — выйти",
+  "/paste … /end — многострочный ввод",
 ];
 
 process.stdout.write("\x1b[2J\x1b[3J\x1b[H");
@@ -108,25 +120,20 @@ for (const message of mcpMessages) {
 
 console.log("");
 
-// Читаем то, что вы печатаете, строчка за строчкой
-const input = createInterface({ input: process.stdin });
-const lines = input[Symbol.asyncIterator]();
+const input = createTerminalInput();
 setApprovalHandler(async ({ action, details }) => {
   // Пайп, CI и ответ модели не могут одобрять опасные действия.
   if (!process.stdin.isTTY || !process.stdout.isTTY) return false;
   const preview = details.replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
     (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
   console.log(orange("Подтверждение: " + action) + "\n" + preview);
-  process.stdout.write("Введите «да» для этого действия, любой другой ответ — отказ › ");
-  const next = await lines.next();
-  return !next.done && next.value.trim().toLowerCase() === "да";
+  return input.approve("Введите «да» для этого действия, любой другой ответ — отказ › ");
 });
 process.stdout.write("вы › ");
 
 while (true) {
-  const next = await lines.next();
-  if (next.done) break;
-  const line = next.value;
+  const line = await input.question();
+  if (line === undefined) break;
   const text = line.trim();
 
   if (text === "/skills") {
@@ -139,11 +146,14 @@ while (true) {
 
   if (text === "/exit") break;
 
-  if (text === "/reset") {
-    agent.reset();
-    console.log(gray("Диалог очищен.\n"));
-  } else if (text !== "") {
+  if (text !== "") {
     try {
+      if (text === "/reset") {
+        agent.reset();
+        console.log(gray("Начат новый диалог. Долговременная память сохранена.\n"));
+        process.stdout.write("вы › ");
+        continue;
+      }
       const answer = await agent.ask(text);
       console.log("\n" + cyan("агент › ") + terminalText(answer) + "\n");
     } catch (error) {
@@ -159,5 +169,6 @@ while (true) {
 }
 
 input.close();
+memory.close();
 stopAllMcp();
 console.log(gray("Пока!"));

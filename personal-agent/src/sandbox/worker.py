@@ -134,8 +134,13 @@ def execute(request):
             if not old:
                 raise ValueError("old_text не должен быть пустым")
             value = file.read(MAX_FILE + 1)
-            if value.count(old) != 1:
-                raise ValueError("Старый текст должен встречаться ровно один раз")
+            matches = value.count(old)
+            if matches != 1:
+                raise ValueError(
+                    "old_text найден " + str(matches) + " раз. Нужен ровно один фрагмент. "
+                    "Прочитай файл и расширь old_text соседней строкой или заголовком раздела, "
+                    "затем передай исправленные аргументы."
+                )
             value = value.replace(old, new, 1)
         if len(value.encode()) > MAX_FILE:
             raise ValueError("Файл слишком большой")

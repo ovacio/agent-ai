@@ -23,7 +23,7 @@ export const writeFileTool: Tool = {
 
 export const editFileTool: Tool = {
   name: "edit_file",
-  description: "Заменить единственное вхождение текста в файле песочницы. Требует подтверждения пользователя.",
+  description: "Заменить единственное вхождение текста в файле песочницы. old_text должен быть уникальным фрагментом, при необходимости с соседними строками и заголовком. Требует подтверждения пользователя.",
   parameters: { type: "object", properties: { path: { type: "string" }, old_text: { type: "string" }, new_text: { type: "string" } }, required: ["path", "old_text", "new_text"] },
   run: async ({ path, old_text, new_text }) => {
     const args = { path: safePath(path), old_text, new_text };

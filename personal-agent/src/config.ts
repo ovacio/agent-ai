@@ -13,5 +13,7 @@ export const config = {
   contextLimit: Number(process.env.CONTEXT_LIMIT || 20000), // при каком размере истории сжимать (токены)
   keepMessages: Number(process.env.KEEP_MESSAGES || 6), // сколько последних сообщений не трогать
   compactModel: process.env.COMPACT_MODEL || "cheap",
+  // При смене локальных весов/обработки задайте новую версию индекса.
+  embeddingVersion: process.env.EMBEDDING_VERSION || "local-multilingual-minilm-faf4aa42-v1",
   embeddingModel: process.env.EMBEDDING_MODEL || "embeddings",
 };
