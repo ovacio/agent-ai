@@ -1,0 +1,84 @@
+import assert from "node:assert/strict";
+import { PassThrough } from "node:stream";
+import { CliInput } from "../src/cli-input.ts";
+
+function terminal(interactive = true) {
+  const source = new PassThrough(), output = new PassThrough();
+  let shown = "";
+  output.on("data", (data) => { shown += data.toString(); });
+  return { source, input: new CliInput(source, output, interactive), shown: () => shown };
+}
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+// Настоящий readline: разделённые маркеры, UTF-8, пустые строки и завершающий LF.
+{
+  const t = terminal();
+  try {
+    let submitted = false;
+    const pending = t.input.nextMessage().then((value) => { submitted = true; return value; });
+    const prompt = "Используй run_command\nбез изменений:\n\nif command -v printenv; then echo ok; fi\n\nПокажи результат.\n";
+    for (const byte of Buffer.from("\x1b[200~" + prompt + "\x1b[201~")) t.source.write(Buffer.from([byte]));
+    await tick();
+    assert.equal(submitted, false, "Вставка не отправляется до отдельного Enter");
+    t.source.write("\r");
+    assert.equal(await pending, prompt, "Весь промпт передаётся без потери строк");
+    assert.equal(t.input.literalMessage, true);
+    assert.equal(t.shown().split("вы › ").length - 1, 1, "Нет двойного приглашения");
+    // Старые строки и незавершённый ввод во время работы агента не дают согласия.
+    t.source.write("да\rстарый ответ");
+    let approved = false;
+    const answer = t.input.confirm().then((value) => { approved = true; return value; });
+    await tick();
+    assert.equal(approved, false);
+    t.source.write("нет\r");
+    assert.equal(await answer, false);
+    const fresh = t.input.confirm();
+    t.source.write("да\r");
+    assert.equal(await fresh, true);
+    // Вставка не может одобрить действие, даже если содержит ровно «да».
+    const pasted = t.input.confirm();
+    t.source.write("\x1b[200~да\n\x1b[201~\r");
+    assert.equal(await pasted, false);
+    const eof = t.input.confirm();
+    t.source.end();
+    assert.equal(await eof, false);
+    assert.equal(await t.input.nextMessage(), undefined);
+  } finally { t.input.close(); }
+}
+
+// Явный режим не зависит от поддержки bracketed paste терминалом.
+{
+  const t = terminal();
+  try {
+    const pending = t.input.nextMessage();
+    t.source.write("/paste\rстрока 1\r\r/exit\r");
+    t.source.write("\x1b[200~/send\nстрока 2\x1b[201~\r");
+    t.source.write("/send\r");
+    assert.equal(await pending, "строка 1\n\n/exit\n/send\nстрока 2");
+    const next = t.input.nextMessage();
+    t.source.write("следующий вопрос\r");
+    assert.equal(await next, "следующий вопрос");
+    assert.equal(t.input.literalMessage, false);
+    const trailing = t.input.nextMessage();
+    t.source.write("/paste\r\x1b[200~текст\n\x1b[201~/send\r");
+    assert.equal(await trailing, "текст");
+    const commandText = t.input.nextMessage();
+    t.source.write("/paste\r/exit\r/send\r");
+    assert.equal(await commandText, "/exit");
+    assert.equal(t.input.literalMessage, true, "Команда внутри /paste остаётся текстом");
+  } finally { t.input.close(); }
+}
+
+// Пайп читается целиком до EOF и никогда не подтверждает опасные действия.
+{
+  const t = terminal(false);
+  try {
+    const pending = t.input.nextMessage();
+    t.source.write("вопрос\n\nкоманда\nда\n");
+    assert.equal(await t.input.confirm(), false);
+    t.source.end();
+    assert.equal(await pending, "вопрос\n\nкоманда\nда\n");
+    assert.equal(await t.input.nextMessage(), undefined);
+  } finally { t.input.close(); }
+}
+console.log("✓ CLI: многострочная вставка, /paste, один prompt, свежее подтверждение и отказ при EOF/пайпе");

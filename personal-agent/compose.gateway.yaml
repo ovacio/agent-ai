@@ -16,11 +16,34 @@ services:
       timeout: 3s
       retries: 20
 
+  embeddings:
+    image: personal-agent-embeddings:minilm-faf4aa42-v1
+    build:
+      context: ./embeddings
+    networks: [embedding-local]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 1g
+    cpus: 2
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 20s
+
   gateway:
     image: ${LITELLM_IMAGE:-ghcr.io/berriai/litellm:main-stable@sha256:ce00096d012719d58c52cecfa373f7c6256dd1b0ff08f6fa607e10e9628f1f46}
     depends_on:
       db:
         condition: service_healthy
+      embeddings:
+        condition: service_healthy
+    networks: [default, embedding-local]
     ports:
       - "${GATEWAY_BIND:-127.0.0.1}:${GATEWAY_PORT:-4000}:4000"
     command: ["--config", "/app/gateway.yaml", "--port", "4000"]
@@ -47,9 +70,12 @@ services:
       MAIN_MODEL: ${MAIN_MODEL:-gigachat/GigaChat-3-Ultra}
       BACKUP_MODEL: ${BACKUP_MODEL:-gigachat/GigaChat-2-Max}
       CHEAP_MODEL: ${CHEAP_MODEL:-gigachat/GigaChat-2}
-      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gigachat/Embeddings}
       GATEWAY_BUDGET_USD: ${GATEWAY_BUDGET_USD:-1}
       GATEWAY_BUDGET_PERIOD: ${GATEWAY_BUDGET_PERIOD:-30d}
 
 volumes:
   spend-data:
+
+networks:
+  embedding-local:
+    internal: true

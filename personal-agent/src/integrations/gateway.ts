@@ -5,7 +5,7 @@ import { calendarEventId, parseCalendarUpdate, parseCalendarDraft, parseCalendar
 import { GoogleHttpError } from "./google-http.ts";
 export const BROKER_OPERATION = "calendar.list_events" as const;
 export type BrokerOperation = typeof BROKER_OPERATION;
-export type BrokerGrant = Readonly<{ operation: BrokerOperation; exchange: (request: unknown) => Promise<object> }>;
+export type BrokerGrant = Readonly<{ operation: BrokerOperation; exchange: (request: unknown, signal?: AbortSignal) => Promise<object> }>;
 
 const object = (value: any): value is Record<string, any> => value !== null && typeof value === "object" && !Array.isArray(value);
 const exact = (value: unknown, keys: string[]): value is Record<string, any> =>
@@ -92,15 +92,15 @@ export class IntegrationGateway {
     if (operation !== BROKER_OPERATION || !this.#origin) throw denied();
     const date = dateArgument(args);
     let used = false;
-    return Object.freeze({ operation, exchange: async (request: unknown) => {
-      if (!exact(request, ["operation", "arguments"]) || request.operation !== operation ||
+    return Object.freeze({ operation, exchange: async (request: unknown, signal?: AbortSignal) => {
+      if (signal?.aborted || !exact(request, ["operation", "arguments"]) || request.operation !== operation ||
           dateArgument(request.arguments) !== date || used) throw denied();
       used = true;
-      return this.listEvents(date);
+      return this.listEvents(date, signal);
     } });
   }
 
-  private async listEvents(date: string): Promise<object> {
+  private async listEvents(date: string, signal?: AbortSignal): Promise<object> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 2000);
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -108,7 +108,7 @@ export class IntegrationGateway {
       // Ни URL, ни метод, ни заголовки не принимаются от модели или MCP.
       const response = await fetch(this.#origin + "/calendar/events?date=" + date, {
         method: "GET", headers: { Authorization: "Bearer " + this.#token, Accept: "application/json" },
-        redirect: "error", proxy: false, signal: controller.signal,
+        redirect: "error", proxy: false, signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
       });
       if (!response.ok || !response.headers.get("content-type")?.startsWith("application/json") || !response.body) throw denied();
       reader = response.body.getReader();

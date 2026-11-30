@@ -126,6 +126,28 @@ try {
     assert.equal(JSON.parse(await forged.run({ date: "2026-11-28" })).events[0].id, "lecture");
     assert.equal(apiRequests, 2, "Даже обход адаптера не обходит разрешения доверенного ядра");
   });
+  await pass("Зависший брокер отменяется при завершении настоящего MCP-контейнера", async () => {
+    const box = new Sandbox();
+    let cancelled: AbortSignal | undefined;
+    const expected = { date: "2026-11-28" };
+    const request = { ...probeRequest("broker"), arguments: expected };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const start = Date.now();
+    try {
+      await assert.rejects(Promise.race([
+        box.mcp(probeImage, request, "none", { operation: BROKER_OPERATION, exchange: async (value, signal) => {
+          const data = value as any;
+          if (data?.operation !== BROKER_OPERATION || JSON.stringify(data.arguments) !== JSON.stringify(expected)) throw new Error("denied");
+          cancelled = signal;
+          return new Promise(() => {}); // Коннектор намеренно игнорирует даже отмену.
+        } }),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Транспорт удерживается зависшим брокером")), 12000); }),
+      ]), SandboxFatalError);
+      assert.equal(cancelled?.aborted, true);
+      assert.ok(Date.now() - start < 12000);
+      await assert.rejects(box.execute("read_file", { path: marker }), SandboxFatalError);
+    } finally { clearTimeout(timer); }
+  });
 
   const tools = await connectAllMcp(() => {}, new Sandbox());
   const tool = (name: string) => {
