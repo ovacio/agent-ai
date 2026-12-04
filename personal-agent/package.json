@@ -6,7 +6,10 @@
   "private": true,
   "scripts": {
     "start": "bun src/cli.ts",
-    "test": "bun --no-env-file test/gateway.test.ts && bun --no-env-file test/agent.test.ts && bun --no-env-file test/terminal-input.test.ts && bun --no-env-file test/memory.test.ts && bun --no-env-file test/sandbox.test.ts && bun --no-env-file test/mcp.test.ts && bun --no-env-file test/broker.test.ts && bun --no-env-file test/approval.test.ts && bun --no-env-file test/transport.test.ts && bun --no-env-file test/calendar.test.ts && bun --no-env-file test/calendar-mutations.test.ts && bun --no-env-file test/reminders.test.ts",
+    "test": "bun --no-env-file test/gateway.test.ts && bun --no-env-file test/agent.test.ts && bun --no-env-file test/terminal-input.test.ts && bun --no-env-file test/memory.test.ts && bun --no-env-file test/sandbox.test.ts && bun --no-env-file test/mcp.test.ts && bun --no-env-file test/broker.test.ts && bun --no-env-file test/approval.test.ts && bun --no-env-file test/transport.test.ts && bun --no-env-file test/calendar.test.ts && bun --no-env-file test/calendar-mutations.test.ts && bun --no-env-file test/reminders.test.ts && bun --no-env-file test/external-calendar.test.ts && bun --no-env-file test/tsu-profile.test.ts",
+    "external-calendar:check": "bun --no-env-file src/external-calendar-check.ts",
+    "test:external-calendar": "bun --no-env-file test/external-calendar.test.ts && bun --no-env-file test/tsu-profile.test.ts",
+    "test:external-calendar:integration": "bun --no-env-file test/external-calendar.integration.ts",
     "calendar:connect": "bun --no-env-file src/calendar-connect.ts",
     "calendar:check": "bun --no-env-file src/calendar-check.ts",
     "test:calendar": "bun --no-env-file test/calendar.test.ts && bun --no-env-file test/calendar-mutations.test.ts",

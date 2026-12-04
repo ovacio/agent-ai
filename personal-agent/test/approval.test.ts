@@ -10,6 +10,26 @@ function terminal(interactive = true) {
 }
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+// Одно приглашение при старте и каждом новом ожидании, включая подтверждение.
+{
+  const t = terminal();
+  try {
+    for (const text of ["первый вопрос", "", "следующий вопрос"]) {
+      const before = t.shown().length;
+      const pending = t.input.nextMessage();
+      assert.equal(t.shown().slice(before).split("вы › ").length - 1, 1);
+      t.source.write(text + "\r");
+      assert.equal(await pending, text);
+    }
+    const before = t.shown().length;
+    const approval = t.input.confirm();
+    assert.equal(t.shown().slice(before).split("Введите «да»").length - 1, 1);
+    assert.ok(!t.shown().slice(before).includes("вы › "));
+    t.source.write("нет\r");
+    assert.equal(await approval, false);
+  } finally { t.input.close(); }
+}
+
 // Настоящий readline: разделённые маркеры, UTF-8, пустые строки и завершающий LF.
 {
   const t = terminal();

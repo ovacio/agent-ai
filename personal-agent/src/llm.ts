@@ -39,6 +39,7 @@ function httpError(status: number, body: string): Error {
   else if (status === 404) detail = "Маршрут или модель недоступны. Проверьте конфигурацию шлюза.";
   else if (status === 408 || status === 504) detail = "Истекло время ожидания ответа модели.";
   else if (status === 429) detail = "Достигнут лимит токенов, запросов или одновременных вызовов.";
+  else if (/properties\.[A-Za-z0-9_.]+\.type.{0,100}wrong type/i.test(body)) detail = "Модель отклонила описание параметров инструмента. Проверьте совместимость схемы с провайдером; пересоздание ключа не поможет.";
   else if (status >= 500) detail = "Шлюз или сервис модели временно недоступен.";
   return new Error(prefix + detail);
 }
