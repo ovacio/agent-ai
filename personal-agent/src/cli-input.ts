@@ -101,9 +101,12 @@ export class CliInput {
     if (this.pending) throw new Error("CLI уже ожидает ввод");
     if (this.closed) return Promise.resolve(undefined);
     if (this.interactive) {
-      this.lines.setPrompt(prompt);
+      this.lines.setPrompt("");
       this.lines.write(null, { ctrl: true, name: "u" });
-      this.output.write(prompt);
+      this.lines.setPrompt(prompt);
+      cursorTo(this.output, 0);
+      clearLine(this.output, 0);
+      this.lines.prompt();
     }
     return new Promise((resolve) => { this.pending = { kind, resolve }; });
   }

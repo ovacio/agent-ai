@@ -1,8 +1,8 @@
 // Доверенный шлюз внешних интеграций. Не является HTTP-прокси или LLM-шлюзом.
-// Личный календарь — нативные операции; старый MCP-имитатор остаётся read-only.
 import { requireApproval } from "../security.ts";
 import { calendarEventId, parseCalendarUpdate, parseCalendarDraft, parseCalendarRange, type CalendarConnector } from "./calendar.ts";
 import { GoogleHttpError } from "./google-http.ts";
+import { parseDirectoryQuery, parseExternalRange, uuid, type ExternalCalendarConnector } from "./external-calendar.ts";
 export const BROKER_OPERATION = "calendar.list_events" as const;
 export type BrokerOperation = typeof BROKER_OPERATION;
 export type BrokerGrant = Readonly<{ operation: BrokerOperation; exchange: (request: unknown, signal?: AbortSignal) => Promise<object> }>;
@@ -22,8 +22,10 @@ export class IntegrationGateway {
   #origin = "";
   #token = "";
   #calendar?: CalendarConnector;
+  #externalCalendar?: ExternalCalendarConnector;
   #attempts = new Set<string>();
-  constructor(calendar: { origin: string; token: string } | { calendar: CalendarConnector }) {
+  constructor(calendar: { origin: string; token: string } | { calendar: CalendarConnector } | { externalCalendar: ExternalCalendarConnector }) {
+    if ("externalCalendar" in calendar) { this.#externalCalendar = calendar.externalCalendar; return; }
     if ("calendar" in calendar) { this.#calendar = calendar.calendar; return; }
     const url = new URL(calendar.origin);
     if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || url.pathname !== "/" ||
@@ -42,6 +44,36 @@ export class IntegrationGateway {
     const range = parseCalendarRange(args);
     if (!this.#calendar) throw new Error("Личный календарь не подключён.");
     return this.#calendar.listEvents(range);
+  }
+
+  get externalCalendarInfo() {
+    if (!this.#externalCalendar) throw new Error("Внешний календарь не подключён.");
+    return this.#externalCalendar.info;
+  }
+
+  async listExternalCalendarEvents(args: unknown) {
+    const range = parseExternalRange(args);
+    if (!this.#externalCalendar) throw new Error("Внешний календарь не подключён.");
+    return this.#externalCalendar.listEvents(range);
+  }
+
+  async findExternalCalendar(args: unknown) {
+    const query = parseDirectoryQuery(args);
+    if (!this.#externalCalendar) throw new Error("Внешний календарь не подключён.");
+    return this.#externalCalendar.find(query);
+  }
+
+  async rememberExternalGroup(args: unknown) {
+    if (!exact(args, ["id"]) || !uuid(args.id)) throw new Error("ТГУ: сохранение принимает только id группы из поиска. approved ничего не разрешает.");
+    const id = args.id;
+    if (!this.#externalCalendar) throw new Error("Внешний календарь не подключён.");
+    const before = this.externalCalendarInfo.groupId;
+    const group = await this.#externalCalendar.resolveGroup(id);
+    if (before === id) return { remembered: true, unchanged: true, group };
+    await requireApproval("tsu.remember_group — запомнить личную группу", { previousGroupId: before ?? null, group });
+    if (this.externalCalendarInfo.groupId !== before) throw new Error("ТГУ: личная группа уже изменилась. Проверьте профиль и подтвердите заново.");
+    this.#externalCalendar.saveGroup(group);
+    return { remembered: true, group };
   }
 
   async createCalendarEvent(args: unknown) {
@@ -122,7 +154,6 @@ export class IntegrationGateway {
         chunks.push(value);
       }
       const text = Buffer.concat(chunks).toString("utf8");
-      // Даже отражённый API токен не попадает в канал MCP или сообщение об ошибке.
       if (text.includes(this.#token)) throw denied();
       const data = JSON.parse(text);
       if (!object(data) || !Array.isArray(data.events) || data.events.length > 50) throw denied();
