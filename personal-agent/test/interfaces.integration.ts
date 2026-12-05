@@ -1,0 +1,173 @@
+// Реальные очередь, HTTP-служба и ядро. Имитируются Telegram и LiteLLM.
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { Database } from "bun:sqlite";
+import { openTaskQueue } from "../src/task-queue.ts";
+import { acceptTelegramUpdate, type TelegramApi } from "../src/interfaces/telegram.ts";
+
+const directory = mkdtempSync(join(tmpdir(), "shared-agent-"));
+let modelCalls = 0;
+let seenProject = false;
+let toolCalls = 0;
+let askTool = false;
+const model = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+  const body = await request.json();
+  if (new URL(request.url).pathname.endsWith("/embeddings")) {
+    return Response.json({ data: body.input.map((_: string, index: number) => ({ index, embedding: [1, 0, 0] })),
+      usage: { total_tokens: 1 } });
+  }
+  modelCalls++;
+  seenProject ||= body.messages.some((entry: { content: string }) => entry.content?.includes("Северный маяк"));
+  const message = askTool && body.messages.at(-1).role === "user"
+    ? { role: "assistant", content: null, tool_calls: [{
+      id: "write", type: "function", function: { name: "action", arguments: '{"text":"ровно это"}' },
+    }] }
+    : { role: "assistant", content: "Продолжаем проект Северный маяк." };
+  return Response.json({ choices: [{ message }], usage: { total_tokens: 1, prompt_tokens: 1 } });
+} });
+process.env.GATEWAY_URL = String(model.url);
+process.env.GATEWAY_KEY = crypto.randomUUID();
+const { startAgentService } = await import("../src/service.ts");
+const { openMemory } = await import("../src/memory.ts");
+const { requireApproval, SandboxFatalError } = await import("../src/security.ts");
+const key = crypto.randomUUID();
+const queue = openTaskQueue(directory);
+const owner = 123456789;
+const tools = [{
+  name: "action", description: "Действие с подтверждением", parameters: {},
+  run: async (args: object) => {
+    await requireApproval("Точное действие", args);
+    toolCalls++;
+    return "Выполнено";
+  },
+}];
+let service = startAgentService({
+  directory, key, port: 0, tools, systemPrompt: "Общая память", ensureReady: async () => {},
+});
+const api = async (path: string, body?: object, token: string = key) => {
+  const response = await fetch(service.url.replace(/\/$/, "") + path, {
+    method: body ? "POST" : "GET", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined, proxy: false,
+  });
+  return { status: response.status, data: await response.json() };
+};
+async function until(test: () => boolean | Promise<boolean>) {
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    if (await test()) return;
+    await Bun.sleep(20);
+  }
+  throw new Error("Не дождались результата");
+}
+try {
+  assert.equal((await api("/tasks", undefined, "wrong")).status, 401);
+  acceptTelegramUpdate(queue, { update_id: 1, message: {
+    from: { id: owner + 1 }, chat: { id: owner + 1, type: "private" }, text: "чужая задача",
+  } }, owner);
+  await Bun.sleep(100);
+  assert.equal(modelCalls, 0);
+  acceptTelegramUpdate(queue, { update_id: 2, message: {
+    from: { id: owner }, chat: { id: owner, type: "private" }, text: "Мой проект — Северный маяк",
+  } }, owner);
+  const telegramTask = queue.list()[0];
+  await until(() => queue.get(telegramTask.id)?.status === "completed");
+  seenProject = false;
+  const cliTask = await api("/tasks", { id: crypto.randomUUID(), question: "Продолжим", parentId: telegramTask.id });
+  await until(() => queue.get(cliTask.data.id)?.status === "completed");
+  assert.ok(seenProject, "Начатый в Telegram проект доступен в CLI");
+
+  askTool = true;
+  const withTool = await api("/tasks", { id: crypto.randomUUID(), question: "Выполни действие" });
+  await until(() => queue.pendingApprovals().length > 0);
+  const approval = queue.pendingApprovals()[0];
+  acceptTelegramUpdate(queue, { update_id: 3, callback_query: {
+    id: "consent", from: { id: owner }, message: { chat: { id: owner, type: "private" } },
+    data: "yes:" + approval.id,
+  } }, owner);
+  await until(() => queue.get(withTool.data.id)?.status === "completed");
+  assert.equal(toolCalls, 1, "Задача CLI подтверждена владельцем через Telegram");
+  assert.equal((await api("/approvals/" + approval.id, { accepted: true })).status, 409);
+  askTool = false;
+
+  service.stop();
+  await service.done;
+  service = startAgentService({ directory, key, port: 0, tools, systemPrompt: "Актуальная инструкция", ensureReady: async () => {} });
+  seenProject = false;
+  const afterRestart = await api("/tasks", { id: crypto.randomUUID(), question: "Как называется проект?" });
+  await until(() => queue.get(afterRestart.data.id)?.status === "completed");
+  assert.ok(seenProject, "Общая память переживает перезапуск процесса");
+
+  service.stop();
+  await service.done;
+  // Авария между сохранением ответа и статусом задачи не повторяет инструменты.
+  const recoveredId = crypto.randomUUID();
+  queue.enqueue({ id: recoveredId, channel: "cli", question: "Уже выполнено" });
+  queue.claim();
+  const memory = openMemory(join(directory, "dialogue.sqlite"));
+  memory.save(memory.state!, { id: recoveredId, messages: [{ role: "assistant", content: "Сохранённый ответ" }] });
+  memory.close();
+  const before = modelCalls;
+  service = startAgentService({ directory, key, port: 0, tools, systemPrompt: "test", ensureReady: async () => {} });
+  assert.equal(queue.get(recoveredId)?.status, "completed");
+  assert.equal(queue.get(recoveredId)?.result, "Сохранённый ответ");
+  assert.equal(modelCalls, before);
+
+  service.stop();
+  await service.done;
+  const interruptedId = crypto.randomUUID();
+  queue.enqueue({ id: interruptedId, channel: "telegram", question: "Незавершённое действие" });
+  queue.claim();
+  service = startAgentService({ directory, key, port: 0, tools, systemPrompt: "test", ensureReady: async () => {} });
+  assert.equal(queue.get(interruptedId)?.status, "interrupted");
+  assert.equal(modelCalls, before, "Неизвестный результат не вызывает автоматический повтор");
+
+  service.stop();
+  await service.done;
+  let provided = false;
+  const deliveries: object[] = [];
+  const fakeTelegram: Pick<TelegramApi, "call"> = {
+    async call<T>(method: string, body: object): Promise<T> {
+      if (method === "getUpdates") {
+        await Bun.sleep(20);
+        if (provided) return [] as T;
+        provided = true;
+        return [{ update_id: 10, message: {
+          from: { id: owner }, chat: { id: owner, type: "private" }, text: "Продолжим из бота после перезапуска",
+        } }] as T;
+      }
+      if (method === "sendMessage") deliveries.push(body);
+      return {} as T;
+    },
+  };
+  service = startAgentService({ directory, key, port: 0, tools, systemPrompt: "test", ensureReady: async () => {},
+    telegram: { owner, token: "test-token" }, telegramApi: fakeTelegram });
+  await until(() => deliveries.some((body) => JSON.stringify(body).includes("Продолжаем проект")));
+  assert.ok(deliveries.every((body) => (body as { chat_id: number }).chat_id === owner));
+  assert.equal(queue.state("telegram.offset:test-token"), "11");
+  console.log("✓ Long polling и очередь исходящих ответов доставляют результат только владельцу");
+
+  // Повторная постановка того же ID идемпотентна, иной текст с тем же ID отклонён.
+  const duplicate = { id: crypto.randomUUID(), question: "Повтор доставки" };
+  const first = await api("/tasks", duplicate);
+  assert.equal((await api("/tasks", duplicate)).data.id, first.data.id);
+  assert.equal((await api("/tasks", { ...duplicate, question: "другой текст" })).status, 400);
+  await until(() => queue.get(first.data.id)?.status === "completed");
+  service.stop();
+  await service.done;
+  const beforeFailure = modelCalls;
+  service = startAgentService({ directory, key, port: 0, tools, systemPrompt: "test",
+    ensureReady: async () => { throw new SandboxFatalError("ВМ остановлена"); } });
+  const failed = await api("/tasks", { id: crypto.randomUUID(), question: "Проверка отказа" });
+  await until(() => queue.get(failed.data.id)?.status === "failed");
+  assert.equal((await api("/tasks")).status, 200, "Очередь можно просмотреть после отказа");
+  assert.equal((await api("/tasks", { id: crypto.randomUUID(), question: "Новый запрос" })).status, 503);
+  assert.equal(modelCalls, beforeFailure, "Без песочницы модель не вызывается");
+  console.log("✓ CLI ↔ Telegram: общая память, очередь, подтверждения, перезапуск и восстановление без повторов");
+} finally {
+  service.stop();
+  await service.done;
+  queue.close();
+  await model.stop(true);
+}

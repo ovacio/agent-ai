@@ -1,4 +1,4 @@
-// Доверенный read-only коннектор. 
+// Доверенный read-only коннектор.
 import { calendarDate, calendarText, record } from "./calendar.ts";
 import { parseDirectoryQuery, uuid, parseExternalRange, parseIntimeConfig, type DirectoryQuery, type DirectoryKind, type DirectoryMatch, type ScheduleKind, type IntimeConfig, type ExternalCalendarConnector, type ExternalCalendarInfo, type ExternalEvent, type ExternalRange, type ExternalSchedule } from "./external-calendar.ts";
 import type { GroupProfile, SavedGroup } from "./external-calendar.ts";

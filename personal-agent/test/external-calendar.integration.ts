@@ -104,15 +104,26 @@ try {
   cpSync(new URL("../mcp.sandbox.json", import.meta.url), join(cliRoot, "mcp.sandbox.json"));
   writeFileSync(join(cliRoot, "external-calendar.json"), JSON.stringify(intimeConfig));
   mode = "cli";
-  const child = Bun.spawn([process.execPath, "--no-env-file", "src/cli.ts"], {
-    cwd: cliRoot, env: { PATH: process.env.PATH, HOME: process.env.HOME, GATEWAY_URL: String(llm.url), GATEWAY_KEY: key, MODEL: "main" },
-    stdin: new Blob(["Проверь доступные инструменты"]), stdout: "pipe", stderr: "pipe", timeout: 30000,
+  // У CLI теперь общий процесс. Изолируем порт, ключ и память от работающего агента владельца.
+  const { startAgentService } = await import("../src/service.ts");
+  const { serviceKey } = await import("../src/runtime-paths.ts");
+  const cliDirectory = join(cliRoot, ".agent-memory");
+  const cliService = startAgentService({
+    directory: cliDirectory, key: serviceKey(cliDirectory), port: 0, tools,
+    systemPrompt: "Проверка расписания через общий процесс", ensureReady: () => box.assertReady(),
   });
-  const [output, error, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  assert.equal(code, 0, output + error); assert.equal(error, "");
-  assert.match(output, /ТГУ inTime: подключён/); assert.match(output, /CLI_READONLY_READY/); assert.ok(!output.includes("Ошибка:"));
-  assert.equal(fixture.state.calls.length, before);
-  console.log("✓ Настоящий CLI регистрирует инструмент без Google OAuth и без сетевого запроса inTime при запуске");
+  try {
+    const child = Bun.spawn([process.execPath, "--no-env-file", "src/cli.ts"], {
+      cwd: cliRoot, env: { PATH: process.env.PATH, HOME: process.env.HOME, GATEWAY_URL: String(llm.url), GATEWAY_KEY: key, MODEL: "main",
+        AGENT_DATA_DIR: cliDirectory, AGENT_PORT: new URL(cliService.url).port },
+      stdin: new Blob(["Проверь доступные инструменты"]), stdout: "pipe", stderr: "pipe", timeout: 30000,
+    });
+    const [output, error, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    assert.equal(code, 0, output + error); assert.equal(error, "");
+    assert.match(output, /ТГУ inTime: подключён/); assert.match(output, /CLI_READONLY_READY/); assert.ok(!output.includes("Ошибка:"));
+    assert.equal(fixture.state.calls.length, before);
+    console.log("✓ Настоящий CLI использует общий процесс и инструмент без Google OAuth и без сетевого запроса inTime при запуске");
+  } finally { cliService.stop(); await cliService.done; }
   await llm.stop(true);
   mode = "read";
   await assert.rejects(agent().ask("Пары"));

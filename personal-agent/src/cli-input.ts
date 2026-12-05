@@ -111,6 +111,8 @@ export class CliInput {
     return new Promise((resolve) => { this.pending = { kind, resolve }; });
   }
 
+  get isClosed() { return this.closed; }
+
   get canShowNotification(): boolean {
     return this.pending?.kind === "message" && !this.pasting && !this.pasted && !this.manual;
   }
