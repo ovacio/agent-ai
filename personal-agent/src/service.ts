@@ -5,10 +5,13 @@ import { createTaskWorker } from "./task-worker.ts";
 import { dataDirectory, serviceKey, servicePort } from "./runtime-paths.ts";
 import { telegramSettings, runTelegram, type TelegramApi, type TelegramSettings } from "./interfaces/telegram.ts";
 import type { Tool } from "./tools/types.ts";
+import type { Reminders } from "./integrations/reminders.ts";
+import { createTelegramReminderDelivery } from "./interfaces/telegram-reminders.ts";
 
 export function startAgentService(options: {
   directory: string; key: string; port: number; tools: Tool[]; systemPrompt: string;
   telegram?: TelegramSettings; telegramApi?: Pick<TelegramApi, "call">; ensureReady?: () => Promise<unknown>;
+  reminders?: Reminders;
 }) {
   const queue = openTaskQueue(options.directory);
   const instance = crypto.randomUUID();
@@ -40,6 +43,10 @@ export function startAgentService(options: {
             });
             if (path === "/tasks") return Response.json(queue.list());
             if (path === "/approvals") return Response.json(queue.pendingApprovals());
+            if (path === "/approval-events") {
+              const after = new URL(request.url).searchParams.get("after");
+              return Response.json(queue.approvalEvents(after === null ? undefined : Number(after)));
+            }
             const match = /^\/tasks\/([a-f0-9-]{36})$/.exec(path);
             if (match) {
               const task = queue.get(match[1]);
@@ -80,15 +87,24 @@ export function startAgentService(options: {
     throw error;
   }
 
+  const reminderDelivery = options.telegram && options.reminders
+    ? createTelegramReminderDelivery(options.reminders, queue, options.telegram.owner) : undefined;
+  let reminderError: unknown;
+  const reminderTimer = reminderDelivery ? setInterval(() => {
+    try { reminderDelivery.pump(); }
+    catch (error) { reminderError = error; controller.abort(); }
+  }, 1000) : undefined;
   const done = (async () => {
     const telegram = options.telegram
       ? runTelegram(queue, options.telegram, controller.signal, console.log, options.telegramApi,
-          () => !worker.halted && !controller.signal.aborted) : Promise.resolve();
+          () => !worker.halted && !controller.signal.aborted, reminderDelivery) : Promise.resolve();
     try {
       while (!controller.signal.aborted) {
         if (!(await worker.runNext())) await Bun.sleep(100);
       }
+      if (reminderError) throw new Error("Очередь напоминаний недоступна. Общий процесс остановлен; проверьте .local и перезапустите его.");
     } finally {
+      clearInterval(reminderTimer);
       controller.abort();
       await telegram;
       await server.stop(true);
@@ -108,7 +124,7 @@ if (import.meta.main) {
     context = await prepareAgentContext(console.log);
     const service = startAgentService({
       directory: dataDirectory, key, port: servicePort(), tools: context.tools,
-      systemPrompt: context.systemPrompt, telegram,
+      systemPrompt: context.systemPrompt, telegram, reminders: context.reminders,
     });
     console.log("Общий процесс агента готов. Telegram: " + (telegram ? "подключён" : "отключён"));
     process.once("SIGINT", service.stop);

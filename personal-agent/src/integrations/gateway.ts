@@ -3,6 +3,7 @@ import { requireApproval } from "../security.ts";
 import { calendarEventId, parseCalendarUpdate, parseCalendarDraft, parseCalendarRange, type CalendarConnector } from "./calendar.ts";
 import { GoogleHttpError } from "./google-http.ts";
 import { parseDirectoryQuery, parseExternalRange, uuid, type ExternalCalendarConnector } from "./external-calendar.ts";
+import { parseGithubArgs, type GithubConnector, type GithubOperation } from "./github.ts";
 export const BROKER_OPERATION = "calendar.list_events" as const;
 export type BrokerOperation = typeof BROKER_OPERATION;
 export type BrokerGrant = Readonly<{ operation: BrokerOperation; exchange: (request: unknown, signal?: AbortSignal) => Promise<object> }>;
@@ -23,8 +24,10 @@ export class IntegrationGateway {
   #token = "";
   #calendar?: CalendarConnector;
   #externalCalendar?: ExternalCalendarConnector;
+  #github?: GithubConnector;
   #attempts = new Set<string>();
-  constructor(calendar: { origin: string; token: string } | { calendar: CalendarConnector } | { externalCalendar: ExternalCalendarConnector }) {
+  constructor(calendar: { origin: string; token: string } | { calendar: CalendarConnector } | { externalCalendar: ExternalCalendarConnector } | { github: GithubConnector }) {
+    if ("github" in calendar) { this.#github = calendar.github; return; }
     if ("externalCalendar" in calendar) { this.#externalCalendar = calendar.externalCalendar; return; }
     if ("calendar" in calendar) { this.#calendar = calendar.calendar; return; }
     const url = new URL(calendar.origin);
@@ -44,6 +47,12 @@ export class IntegrationGateway {
     const range = parseCalendarRange(args);
     if (!this.#calendar) throw new Error("Личный календарь не подключён.");
     return this.#calendar.listEvents(range);
+  }
+
+  async githubRead(operation: GithubOperation, input: unknown): Promise<object> {
+    const args = parseGithubArgs(operation, input);
+    if (!this.#github) throw new Error("GitHub не подключён.");
+    return this.#github.execute(operation, args);
   }
 
   get externalCalendarInfo() {

@@ -9,7 +9,8 @@ const MAX_INPUT = 65536;
 export class CliInput {
   literalMessage = false;
   private readonly stream = new PassThrough();
-  private readonly lines: Interface;
+  private lines: Interface;
+  private history: string[] = [];
   private readonly decoder = new StringDecoder("utf8");
   private pending?: { kind: "message" | "confirmation"; resolve: (value?: string) => void };
   private fragments: string[] = [];
@@ -26,9 +27,7 @@ export class CliInput {
   constructor(private readonly source: Readable, private readonly output: Writable, readonly interactive: boolean) {
     const terminal = source as Readable & { isRaw?: boolean; setRawMode?: (enabled: boolean) => void };
     this.wasRaw = Boolean(terminal.isRaw);
-    this.lines = createInterface({ input: this.stream, output: interactive ? output : undefined, terminal: interactive });
-    this.lines.on("line", (line) => this.line(line));
-    this.lines.on("close", () => this.close());
+    this.lines = this.createLines();
     if (interactive) {
       terminal.setRawMode?.(true);
       output.write("\x1b[?2004h");
@@ -88,7 +87,12 @@ export class CliInput {
 
   private finish(value?: string) {
     const pending = this.pending;
-    if (pending?.kind === "message") this.literalMessage = this.pasted || this.manual;
+    if (pending?.kind === "message") {
+      // Отдельную /reset часто копируют из сообщения о лимите. Enter после
+      // вставки должен запустить команду; код/цитаты и явный /paste остаются текстом.
+      const standaloneReset = value?.trim() === "/reset";
+      this.literalMessage = this.manual || (this.pasted && !standaloneReset);
+    }
     this.pending = undefined;
     this.fragments = [];
     this.pasted = false;
@@ -102,13 +106,30 @@ export class CliInput {
     if (this.closed) return Promise.resolve(undefined);
     if (this.interactive) {
       this.lines.setPrompt("");
-      this.lines.write(null, { ctrl: true, name: "u" });
+      this.clearDraft();
       this.lines.setPrompt(prompt);
       cursorTo(this.output, 0);
       clearLine(this.output, 0);
       this.lines.prompt();
     }
     return new Promise((resolve) => { this.pending = { kind, resolve }; });
+  }
+
+  private clearDraft() {
+    // В Bun Ctrl+U может не очищать буфер. Новый редактор гарантирует свежий ввод
+    // без записи в readonly-поля readline; stdin по-прежнему принадлежит CliInput.
+    this.lines.removeListener("close", this.close);
+    this.lines.close();
+    this.lines = this.createLines();
+  }
+
+  private createLines(): Interface {
+    const lines = createInterface({ input: this.stream, output: this.interactive ? this.output : undefined,
+      terminal: this.interactive, history: this.history });
+    lines.on("line", (line) => this.line(line));
+    lines.on("history", (history) => { this.history = [...history]; });
+    lines.on("close", this.close);
+    return lines;
   }
 
   get isClosed() { return this.closed; }
@@ -135,10 +156,18 @@ export class CliInput {
     return this.read("message", "вы › ");
   }
 
-  async confirm(): Promise<boolean> {
-    if (!this.interactive) return false;
-    const answer = await this.read("confirmation", "Введите «да» для этого действия, любой другой ответ — отказ › ");
-    return answer?.trim().toLowerCase() === "да";
+  async confirm(signal?: AbortSignal): Promise<boolean> {
+    if (!this.interactive || signal?.aborted) return false;
+    const pending = this.read("confirmation", "Введите «да» для этого действия, любой другой ответ — отказ › ");
+    const cancel = () => {
+      if (this.pending?.kind !== "confirmation") return;
+      this.clearDraft();
+      this.output.write("\n");
+      this.finish();
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
+    try { return (await pending)?.trim().toLowerCase() === "да"; }
+    finally { signal?.removeEventListener("abort", cancel); }
   }
 
   private end = () => {

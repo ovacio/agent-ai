@@ -8,6 +8,8 @@ import { findSkills } from "./tools/skills.ts";
 import { SandboxFatalError } from "./security.ts";
 import { reminderLabel, startReminderLoop } from "./integrations/reminders.ts";
 import type { PendingApproval } from "./task-queue.ts";
+import { formatApproval } from "./approval-format.ts";
+import { confirmSharedApproval } from "./interfaces/shared-approval.ts";
 
 // Цвета в терминале
 const terminalText = (text: string) => text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
@@ -68,6 +70,7 @@ for (const message of mcpMessages) {
 
 console.log(gray(personalCalendar ? "  Google Calendar: подключён · изменения после подтверждения · " + personalCalendar.calendarInfo.timeZone : "  Google Calendar: не подключён (см. notes/google-calendar-guide.md)"));
 console.log(gray(externalCalendar ? "  ТГУ inTime: подключён · только чтение · Asia/Tomsk · " + (externalCalendar.externalCalendarInfo.groupName ? "ваша группа: " + externalCalendar.externalCalendarInfo.groupName : "личная группа ещё не указана — спрошу при запросе расписания") : "  ТГУ inTime: не подключён (нет external-calendar.json)"));
+console.log(gray("  Новые напоминания: " + (reminders.delivery === "telegram" ? "Telegram владельца · нужен работающий agent:serve" : "терминал · Telegram не настроен")));
 
 console.log("");
 
@@ -79,12 +82,34 @@ const stopReminders = startReminderLoop(reminders, (reminder) => {
 }, () => input.canShowNotification,
   () => input.showNotification(red("Очередь напоминаний недоступна. Проверьте .local и перезапустите CLI.")));
 const confirm = async (approval: PendingApproval) => {
-  console.log(orange("Подтверждение для задачи " + approval.task_id + ": " + approval.action));
-  console.log(terminalText(approval.details));
-  const accepted = await input.confirm();
-  try { await service.decide(approval.id, accepted); }
+  console.log(orange(formatApproval(approval)));
+  try {
+    if (await confirmSharedApproval(input, approval.id, service) === "remote") {
+      console.log(gray("Запрос уже обработан в другом интерфейсе или истёк; ввод в терминале больше не нужен."));
+    }
+  }
   catch (error) { console.log(gray((error as Error).message)); }
 };
+
+// Решения Telegram видны и в простаивающем CLI. Не мешаем вставке текста/подтверждению.
+let approvalCursor: number | undefined;
+let checkingApprovals = false;
+const shownEvents = new Set<number>();
+const approvalNotifications = setInterval(async () => {
+  if (checkingApprovals || !input.canShowNotification) return;
+  checkingApprovals = true;
+  try {
+    const page = await service.approvalEvents(approvalCursor);
+    if (input.canShowNotification) {
+      for (const event of page.events) {
+        if (!shownEvents.has(event.id)) input.showNotification(gray(event.text));
+      }
+      approvalCursor = page.cursor;
+      for (const id of shownEvents) if (id <= page.cursor) shownEvents.delete(id);
+    }
+  } catch { /* Общий процесс может ещё не работать; он запускается при первом запросе. */ }
+  finally { checkingApprovals = false; }
+}, 500);
 
 const waitForTask = async (id: string) => {
   let lastEvent = 0;
@@ -94,6 +119,7 @@ const waitForTask = async (id: string) => {
     const { task, events } = await service.task(id);
     for (const event of events.filter(({ id }) => id > lastEvent)) {
       console.log(gray("  " + event.text));
+      shownEvents.add(event.id);
       lastEvent = event.id;
     }
     if (["completed", "failed", "interrupted"].includes(task.status)) {
@@ -131,7 +157,8 @@ try {
         if (!input.literalMessage && text === "/reminders") {
           const result = reminders.list();
           for (const reminder of result.reminders) {
-            console.log(gray(reminder.id + " · " + reminder.status + " · " +
+            const status = { pending: "ожидает", queued: "в очереди отправки", delivered: "доставлено", cancelled: "отменено" }[reminder.deliveryStatus];
+            console.log(gray(reminder.id + " · " + status + " · " + (reminder.delivery === "telegram" ? "Telegram" : "терминал") + " · " +
               reminderLabel(reminder) + " · " + reminder.text));
           }
           if (!result.reminders.length) console.log(gray("Напоминаний пока нет."));
@@ -149,7 +176,7 @@ try {
           const approvals = await service.approvals();
           for (const approval of approvals) {
             console.log(gray(approval.id + " · задача " + approval.task_id + " · " + approval.action));
-            console.log(terminalText(approval.details));
+            console.log(terminalText(formatApproval(approval)));
           }
           if (!approvals.length) console.log(gray("Ожидающих подтверждений нет."));
           continue;
@@ -184,6 +211,7 @@ try {
   }
 } finally {
   stopReminders();
+  clearInterval(approvalNotifications);
   input.close();
   context.close();
 }

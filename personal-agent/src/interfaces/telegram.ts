@@ -1,4 +1,5 @@
-import type { TaskQueue } from "../task-queue.ts";
+import type { Outgoing, TaskQueue } from "../task-queue.ts";
+import { formatApproval } from "../approval-format.ts";
 
 export type TelegramSettings = { token: string; owner: number };
 type TelegramUser = { id: number; is_bot?: boolean };
@@ -44,7 +45,7 @@ export const telegramHelp = "Общая память с CLI подключена
   "/reset — новый общий диалог\nИзменения файлов и команды подтверждаются отдельными кнопками.";
 
 export function acceptTelegramUpdate(queue: TaskQueue, update: TelegramUpdate, owner: number, scope = "default", canEnqueue = true) {
-  let callback: { id: string; text: string } | undefined;
+  let callback: { id: string; text: string; notice?: string } | undefined;
   queue.acceptTelegram(update.update_id, () => {
     const message = update.message;
     const query = update.callback_query;
@@ -54,8 +55,12 @@ export function acceptTelegramUpdate(queue: TaskQueue, update: TelegramUpdate, o
       query.message?.chat.type === "private" && query.message.chat.id === owner;
     if (ownCallback) {
       const match = /^(yes|no):([a-f0-9-]{36})$/.exec(query.data || "");
-      const changed = Boolean(match && queue.decide(match[2], match[1] === "yes"));
-      callback = { id: query.id, text: changed ? "Ответ принят" : "Подтверждение уже закрыто или истекло" };
+      const changed = Boolean(match && queue.decide(match[2], match[1] === "yes", "telegram"));
+      callback = { id: query.id, text: changed ? (match![1] === "yes" ? "Действие разрешено" : "Действие отклонено") : "Подтверждение уже закрыто или истекло" };
+      if (changed) {
+        const approval = queue.approval(match![2])!;
+        callback.notice = "Telegram: " + callback.text + " · " + formatApproval(approval).split("\n").slice(0, 2).join(" · ");
+      }
       return;
     }
     if (!ownMessage || typeof message.text !== "string") return;
@@ -99,6 +104,7 @@ export async function runTelegram(
   log: (text: string) => void,
   api: Pick<TelegramApi, "call"> = new TelegramApi(settings.token),
   canEnqueue = () => true,
+  delivery?: { shouldSend: (item: Outgoing) => boolean; delivered: (item: Outgoing) => void },
 ) {
   const scope = settings.token.split(":")[0];
   const poll = async () => {
@@ -113,6 +119,7 @@ export async function runTelegram(
         for (const update of updates) {
           const callback = acceptTelegramUpdate(queue, update, settings.owner, scope, canEnqueue());
           if (callback) {
+            if (callback.notice) log(callback.notice.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, " "));
             try { await api.call("answerCallbackQuery", { callback_query_id: callback.id, text: callback.text }, signal); }
             catch { /* Решение уже сохранено. Повторное нажатие не повторит действие. */ }
           }
@@ -131,7 +138,9 @@ export async function runTelegram(
       if (!outgoing) { await Bun.sleep(200); continue; }
       if (outgoing.chat_id !== settings.owner) { queue.delivered(outgoing.id); continue; }
       try {
+        if (delivery && !delivery.shouldSend(outgoing)) { queue.delivered(outgoing.id); continue; }
         await api.call("sendMessage", { chat_id: settings.owner, ...JSON.parse(outgoing.payload) }, signal);
+        delivery?.delivered(outgoing);
         queue.delivered(outgoing.id);
       } catch {
         queue.deliveryFailed(outgoing.id, Math.min(60000, 1000 * 2 ** Math.min(outgoing.attempts, 6)));

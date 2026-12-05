@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { privateDirectory, privateFile } from "./runtime-paths.ts";
 import type { Approval } from "./security.ts";
+import { formatApproval } from "./approval-format.ts";
 
 export type Channel = "cli" | "telegram";
 export type TaskStatus = "queued" | "running" | "waiting_approval" | "completed" | "failed" | "interrupted";
@@ -10,7 +11,8 @@ export type Task = {
   status: TaskStatus; result: string | null; created_at: string; updated_at: string;
 };
 export type PendingApproval = Approval & { id: string; task_id: string; expires_at: number; decision: number | null };
-export type Outgoing = { id: number; payload: string; chat_id: number; attempts: number };
+export type Outgoing = { id: number; unique_key: string; payload: string; chat_id: number; attempts: number };
+export type ApprovalEvent = { id: number; task_id: string; text: string };
 
 export function splitMessage(text: string): string[] {
   const parts: string[] = [];
@@ -51,7 +53,14 @@ export function openTaskQueue(directory: string) {
       attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS task_status ON tasks(status);
+    CREATE INDEX IF NOT EXISTS outbox_parts ON outbox(rtrim(unique_key,'0123456789'),delivered,id);
   `);
+  db.transaction(() => {
+    if (!db.query<{ name: string }, []>("PRAGMA table_info(task_events)").all().some((column) => column.name === "kind")) {
+      db.exec("ALTER TABLE task_events ADD COLUMN kind TEXT NOT NULL DEFAULT 'progress'");
+    }
+    db.exec("CREATE INDEX IF NOT EXISTS task_event_kind ON task_events(kind,id)");
+  }).immediate();
 
   const get = (id: string) => db.query<Task, [string]>("SELECT * FROM tasks WHERE id=?").get(id);
   const state = (key: string) => db.query<{ value: string }, [string]>("SELECT value FROM runtime_state WHERE key=?").get(key)?.value;
@@ -59,9 +68,10 @@ export function openTaskQueue(directory: string) {
     "INSERT INTO runtime_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [key, value],
   );
   const outgoing = (key: string, chat: number, text: string, replyMarkup?: object) => {
-    for (const [index, part] of splitMessage(text).entries()) {
+    const parts = splitMessage(text);
+    for (const [index, part] of parts.entries()) {
       db.run("INSERT OR IGNORE INTO outbox(unique_key,chat_id,payload) VALUES(?,?,?)",
-        [key + ":" + index, chat, JSON.stringify({ text: part, ...(replyMarkup && index === 0 ? { reply_markup: replyMarkup } : {}) })]);
+        [key + ":" + index, chat, JSON.stringify({ text: part, ...(replyMarkup && index === parts.length - 1 ? { reply_markup: replyMarkup } : {}) })]);
     }
   };
   const enqueue = (input: { id: string; channel: Channel; kind?: "ask" | "reset"; question: string; parentId?: string }) => {
@@ -88,11 +98,21 @@ export function openTaskQueue(directory: string) {
     db.run("UPDATE approvals SET decision=0 WHERE task_id=? AND decision IS NULL", [id]);
     if (owner && get(id)?.channel === "telegram") outgoing("result:" + id, owner, "Задача " + id + "\n" + result);
   });
-  const decide = (id: string, accepted: boolean) => db.run(
-    `UPDATE approvals SET decision=? WHERE id=? AND decision IS NULL AND expires_at>?
-     AND task_id IN (SELECT id FROM tasks WHERE status='waiting_approval')`,
-    [accepted ? 1 : 0, id, Date.now()],
-  ).changes === 1;
+  const decide = db.transaction((id: string, accepted: boolean, source: "cli" | "telegram" | "system" = "cli") => {
+    const changed = db.run(
+      `UPDATE approvals SET decision=? WHERE id=? AND decision IS NULL AND expires_at>?
+       AND task_id IN (SELECT id FROM tasks WHERE status='waiting_approval')`,
+      [accepted ? 1 : 0, id, Date.now()],
+    ).changes === 1;
+    if (changed) {
+      const approval = db.query<PendingApproval, [string]>("SELECT * FROM approvals WHERE id=?").get(id)!;
+      const channel = source === "telegram" ? "Telegram" : source === "cli" ? "терминале" : "общем процессе";
+      const operation = formatApproval(approval).split("\n").slice(0, 2).join(" · ").slice(0, 300);
+      db.run("INSERT INTO task_events(task_id,text,kind) VALUES(?,?,'approval')", [approval.task_id,
+        "Подтверждение: " + (accepted ? "разрешено" : "отклонено") + " в " + channel + " · " + operation]);
+    }
+    return changed;
+  });
 
   return {
     get, state, putState, outgoing, finish, decide,
@@ -111,6 +131,15 @@ export function openTaskQueue(directory: string) {
     events: (id: string) => db.query<{ id: number; text: string }, [string]>(
       "SELECT id,text FROM task_events WHERE task_id=? ORDER BY id",
     ).all(id),
+    approvalEvents(after?: number): { cursor: number; events: ApprovalEvent[] } {
+      if (after === undefined) {
+        const row = db.query<{ cursor: number }, []>("SELECT COALESCE(MAX(id),0) AS cursor FROM task_events WHERE kind='approval'").get()!;
+        return { cursor: row.cursor, events: [] };
+      }
+      if (!Number.isSafeInteger(after) || after < 0) throw new Error("Некорректный курсор событий.");
+      const events = db.query<ApprovalEvent, [number]>("SELECT id,task_id,text FROM task_events WHERE kind='approval' AND id>? ORDER BY id LIMIT 100").all(after);
+      return { cursor: events.at(-1)?.id ?? after, events };
+    },
     pendingApprovals: () => db.query<PendingApproval, [number]>(
       "SELECT * FROM approvals WHERE decision IS NULL AND expires_at>? ORDER BY rowid",
     ).all(Date.now()),
@@ -123,8 +152,7 @@ export function openTaskQueue(directory: string) {
           [id, taskId, request.action, request.details, expires]);
         db.run("UPDATE tasks SET status='waiting_approval' WHERE id=?", [taskId]);
         if (owner) outgoing("approval:" + id, owner,
-          "Подтверждение для задачи " + taskId + "\n" + request.action + "\n" + request.details +
-          "\nДействует 5 минут. Подробности также доступны в CLI через /approve " + id,
+          formatApproval(request) + "\n\nРазрешить это действие?\nДействует 5 минут. Можно ответить здесь или в терминале.",
           { inline_keyboard: [[{ text: "Разрешить", callback_data: "yes:" + id }, { text: "Отклонить", callback_data: "no:" + id }]] });
         return id;
       })();
@@ -140,7 +168,11 @@ export function openTaskQueue(directory: string) {
       putState("telegram.offset:" + scope, String(offset));
     }),
     nextOutgoing: () => db.query<Outgoing, [number]>(
-      "SELECT id,payload,chat_id,attempts FROM outbox WHERE delivered=0 AND next_at<=? ORDER BY id LIMIT 1",
+      `SELECT current.id,current.unique_key,current.payload,current.chat_id,current.attempts FROM outbox AS current
+       WHERE current.delivered=0 AND current.next_at<=? AND NOT EXISTS (
+         SELECT 1 FROM outbox AS earlier WHERE earlier.delivered=0 AND earlier.id<current.id
+         AND rtrim(earlier.unique_key,'0123456789')=rtrim(current.unique_key,'0123456789')
+       ) ORDER BY current.id LIMIT 1`,
     ).get(Date.now()),
     delivered(id: number) { db.run("UPDATE outbox SET delivered=1 WHERE id=?", [id]); },
     deliveryFailed(id: number, delay: number) {

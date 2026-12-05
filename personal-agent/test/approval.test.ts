@@ -10,6 +10,27 @@ function terminal(interactive = true) {
 }
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+// Вставленная отдельная /reset — команда после Enter; блок текста ей не становится.
+{
+  const t = terminal();
+  try {
+    const reset = t.input.nextMessage();
+    t.source.write("\x1b[200~/reset\n\x1b[201~");
+    await tick();
+    t.source.write("\r");
+    assert.equal((await reset)?.trim(), "/reset");
+    assert.equal(t.input.literalMessage, false);
+    const example = t.input.nextMessage();
+    t.source.write("\x1b[200~Пример:\n/reset\x1b[201~\r");
+    assert.equal(await example, "Пример:\n/reset");
+    assert.equal(t.input.literalMessage, true);
+    const literal = t.input.nextMessage();
+    t.source.write("/paste\r/reset\r/send\r");
+    assert.equal(await literal, "/reset");
+    assert.equal(t.input.literalMessage, true);
+  } finally { t.input.close(); }
+}
+
 // Одно приглашение при старте и каждом новом ожидании, включая подтверждение.
 {
   const t = terminal();

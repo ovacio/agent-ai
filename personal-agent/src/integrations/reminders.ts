@@ -4,7 +4,12 @@ import { join } from "node:path";
 import { calendarText, calendarTimestamp, calendarTimeZone, record } from "./calendar.ts";
 import { requireApproval } from "../security.ts";
 
-export type Reminder = { id: string; text: string; at: string; timeZone: string; status: "pending" | "delivered" | "cancelled"; version: number };
+export type Reminder = {
+  id: string; text: string; at: string; timeZone: string;
+  status: "pending" | "delivered" | "cancelled"; version: number;
+  delivery: "cli" | "telegram"; deliveryStatus: "pending" | "queued" | "delivered" | "cancelled";
+};
+const columns = "id,text,at,timeZone,status,version,delivery,CASE WHEN status='pending' AND queued=1 THEN 'queued' ELSE status END AS deliveryStatus";
 const exact = (input: unknown, keys: string[]): input is Record<string, unknown> => record(input) && Object.keys(input).length === keys.length && keys.every((key) => Object.hasOwn(input, key));
 const reminderId = (args: unknown) => {
   if (!exact(args, ["id"]) || typeof args.id !== "string" || !/^[a-f0-9-]{36}$/.test(args.id)) throw new Error("Напоминание: нужен только id из списка.");
@@ -18,7 +23,7 @@ export class Reminders {
   #db: Database;
   #zone: string;
   #now: () => number;
-  constructor(root = process.cwd(), timeZone = "Asia/Tomsk", now = Date.now) {
+  constructor(root = process.cwd(), timeZone = "Asia/Tomsk", now = Date.now, readonly delivery: "cli" | "telegram" = "cli") {
     this.#zone = calendarTimeZone(timeZone); this.#now = now;
     const directory = join(root, ".local");
     if (!existsSync(directory)) mkdirSync(directory, { mode: 0o700 });
@@ -36,6 +41,12 @@ export class Reminders {
       CREATE TABLE IF NOT EXISTS reminders (id TEXT PRIMARY KEY, text TEXT NOT NULL, at TEXT NOT NULL, timeZone TEXT NOT NULL,
         status TEXT NOT NULL CHECK(status IN ('pending','delivered','cancelled')), version INTEGER NOT NULL DEFAULT 1);
       CREATE INDEX IF NOT EXISTS reminders_due ON reminders(status, at);`);
+    this.#db.transaction(() => {
+      const fields = this.#db.query<{ name: string }, []>("PRAGMA table_info(reminders)").all();
+      // Старые напоминания остаются в CLI: первоначальное согласие было именно на этот канал.
+      if (!fields.some((field) => field.name === "delivery")) this.#db.exec("ALTER TABLE reminders ADD COLUMN delivery TEXT NOT NULL DEFAULT 'cli' CHECK(delivery IN ('cli','telegram'))");
+      if (!fields.some((field) => field.name === "queued")) this.#db.exec("ALTER TABLE reminders ADD COLUMN queued INTEGER NOT NULL DEFAULT 0 CHECK(queued IN (0,1))");
+    }).immediate();
   }
   close() { this.#db.close(); }
   #draft(args: unknown) {
@@ -46,24 +57,24 @@ export class Reminders {
     return Object.freeze({ text, at, timeZone: this.#zone });
   }
   #get(id: string): Reminder {
-    const row = this.#db.query("SELECT * FROM reminders WHERE id = ?").get(id) as Reminder | null;
+    const row = this.#db.query(`SELECT ${columns} FROM reminders WHERE id = ?`).get(id) as Reminder | null;
     if (!row || row.status !== "pending") throw new Error("Напоминание не найдено, уже показано или отменено.");
     return row;
   }
   list(args: unknown = {}) {
     if (!exact(args, [])) throw new Error("Список напоминаний не принимает аргументы.");
-    const rows = this.#db.query("SELECT * FROM reminders ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, at DESC LIMIT 101").all() as Reminder[];
+    const rows = this.#db.query(`SELECT ${columns} FROM reminders ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, at DESC LIMIT 101`).all() as Reminder[];
     return { reminders: rows.slice(0, 100), truncated: rows.length > 100 };
   }
   async create(args: unknown): Promise<Reminder> {
     const draft = this.#draft(args);
-    await requireApproval("reminders.create — напомнить в терминале", { ...draft, localTime: reminderLabel(draft), delivery: "В открытом CLI; пропущенное — после запуска. Без Google и модели." });
+    await requireApproval("reminders.create — создать напоминание", { ...draft, localTime: reminderLabel(draft), delivery: this.delivery });
     if (Date.parse(draft.at) <= this.#now()) throw new Error("Время напоминания уже прошло во время подтверждения.");
-    const row: Reminder = { id: crypto.randomUUID(), ...draft, status: "pending", version: 1 };
+    const row: Reminder = { id: crypto.randomUUID(), ...draft, status: "pending", version: 1, delivery: this.delivery, deliveryStatus: "pending" };
     this.#db.transaction(() => {
       const count = this.#db.query("SELECT count(*) AS n FROM reminders WHERE status = 'pending'").get() as { n: number };
       if (count.n >= 1000) throw new Error("Лимит: 1000 активных напоминаний.");
-      this.#db.query("INSERT INTO reminders (id,text,at,timeZone,status,version) VALUES (?,?,?,?,?,?)").run(row.id,row.text,row.at,row.timeZone,row.status,row.version);
+      this.#db.query("INSERT INTO reminders (id,text,at,timeZone,status,version,delivery) VALUES (?,?,?,?,?,?,?)").run(row.id,row.text,row.at,row.timeZone,row.status,row.version,row.delivery);
     }).immediate();
     return row;
   }
@@ -72,7 +83,7 @@ export class Reminders {
     const id = reminderId({ id: args.id }), draft = this.#draft({ text: args.text, at: args.at }), before = this.#get(id);
     await requireApproval("reminders.update — изменить напоминание", { before, after: draft, localTime: reminderLabel(draft) });
     if (Date.parse(draft.at) <= this.#now()) throw new Error("Время напоминания уже прошло во время подтверждения.");
-    const result = this.#db.query("UPDATE reminders SET text=?, at=?, timeZone=?, version=version+1 WHERE id=? AND version=? AND status='pending'").run(draft.text,draft.at,draft.timeZone,id,before.version);
+    const result = this.#db.query("UPDATE reminders SET text=?, at=?, timeZone=?, queued=0, version=version+1 WHERE id=? AND version=? AND status='pending'").run(draft.text,draft.at,draft.timeZone,id,before.version);
     if (result.changes !== 1) throw new Error("Напоминание изменилось или уже доставлено. Прочитайте список заново.");
     return this.#get(id);
   }
@@ -87,13 +98,31 @@ export class Reminders {
   // но до commit возможен повтор: доставка как минимум один раз, не exactly-once.
   deliverDue(notify: (reminder: Reminder) => void): number {
     return this.#db.transaction(() => {
-      const rows = this.#db.query("SELECT * FROM reminders WHERE status='pending' AND at<=? ORDER BY at LIMIT 20").all(new Date(this.#now()).toISOString()) as Reminder[];
+      const rows = this.#db.query(`SELECT ${columns} FROM reminders WHERE status='pending' AND delivery='cli' AND at<=? ORDER BY at LIMIT 20`).all(new Date(this.#now()).toISOString()) as Reminder[];
       for (const row of rows) {
         notify({ ...row });
         this.#db.query("UPDATE reminders SET status='delivered', version=version+1 WHERE id=?").run(row.id);
       }
       return rows.length;
     }).immediate();
+  }
+  // Сначала сохраняется исходящее сообщение в общей очереди, затем отметка queued.
+  // При аварии между БД повторный enqueue с тем же ключом идемпотентен.
+  queueTelegramDue(enqueue: (reminder: Reminder) => void): number {
+    return this.#db.transaction(() => {
+      const rows = this.#db.query(`SELECT ${columns} FROM reminders WHERE status='pending' AND delivery='telegram' AND queued=0 AND at<=? ORDER BY at LIMIT 20`).all(new Date(this.#now()).toISOString()) as Reminder[];
+      for (const row of rows) {
+        enqueue(row);
+        this.#db.run("UPDATE reminders SET queued=1 WHERE id=? AND version=?", [row.id, row.version]);
+      }
+      return rows.length;
+    }).immediate();
+  }
+  telegramPending(id: string, version: number): boolean {
+    return Boolean(this.#db.query("SELECT id FROM reminders WHERE id=? AND version=? AND status='pending' AND delivery='telegram' AND at<=?").get(id, version, new Date(this.#now()).toISOString()));
+  }
+  telegramDelivered(id: string, version: number) {
+    this.#db.run("UPDATE reminders SET status='delivered',version=version+1 WHERE id=? AND version=? AND status='pending' AND delivery='telegram'", [id, version]);
   }
 }
 
