@@ -6,10 +6,14 @@
   "private": true,
   "scripts": {
     "agent:serve": "bun src/service.ts",
+    "github:connect": "bun --no-env-file src/github-connect.ts",
+    "github:check": "bun --no-env-file src/github-check.ts",
+    "test:github": "bun --no-env-file test/github.test.ts",
+    "test:github:integration": "bun --no-env-file test/github.integration.ts",
     "agent:stop": "bun src/service-control.ts",
     "telegram:pair": "bun src/telegram-pair.ts",
     "start": "bun src/cli.ts",
-    "test": "bun --no-env-file test/gateway.test.ts && bun --no-env-file test/agent.test.ts && bun --no-env-file test/terminal-input.test.ts && bun --no-env-file test/memory.test.ts && bun --no-env-file test/sandbox.test.ts && bun --no-env-file test/mcp.test.ts && bun --no-env-file test/broker.test.ts && bun --no-env-file test/approval.test.ts && bun --no-env-file test/transport.test.ts && bun --no-env-file test/interfaces.test.ts && bun --no-env-file test/interfaces.integration.ts && bun --no-env-file test/calendar.test.ts && bun --no-env-file test/calendar-mutations.test.ts && bun --no-env-file test/reminders.test.ts && bun --no-env-file test/external-calendar.test.ts && bun --no-env-file test/tsu-profile.test.ts",
+    "test": "bun --no-env-file test/gateway.test.ts && bun --no-env-file test/agent.test.ts && bun --no-env-file test/terminal-input.test.ts && bun --no-env-file test/memory.test.ts && bun --no-env-file test/sandbox.test.ts && bun --no-env-file test/mcp.test.ts && bun --no-env-file test/broker.test.ts && bun --no-env-file test/approval.test.ts && bun --no-env-file test/transport.test.ts && bun --no-env-file test/interfaces.test.ts && bun --no-env-file test/interfaces.integration.ts && bun --no-env-file test/calendar.test.ts && bun --no-env-file test/calendar-mutations.test.ts && bun --no-env-file test/reminders.test.ts && bun --no-env-file test/telegram-reminders.test.ts && bun --no-env-file test/external-calendar.test.ts && bun --no-env-file test/tsu-profile.test.ts && bun --no-env-file test/github.test.ts",
     "test:interfaces": "bun --no-env-file test/interfaces.test.ts && bun --no-env-file test/interfaces.integration.ts",
     "test:memory:integration": "bun test/memory.integration.ts",
     "test:memory": "bun --no-env-file test/memory.test.ts",
@@ -28,7 +32,8 @@
     "calendar:check": "bun --no-env-file src/calendar-check.ts",
     "test:calendar": "bun --no-env-file test/calendar.test.ts && bun --no-env-file test/calendar-mutations.test.ts",
     "test:reminders": "bun --no-env-file test/reminders.test.ts",
-    "test:calendar:integration": "bun --no-env-file test/calendar.integration.ts"
+    "test:calendar:integration": "bun --no-env-file test/calendar.integration.ts",
+    "test:reminders:integration": "bun --no-env-file test/telegram-reminders.test.ts"
   },
   "devDependencies": {
     "@types/bun": "latest",

@@ -43,13 +43,13 @@ export function createTaskWorker(queue: TaskQueue, directory: string, tools: Too
         while (!options.signal?.aborted) {
           const approval = queue.approval(id)!;
           if (approval.decision !== null || approval.expires_at <= Date.now()) {
-            queue.decide(id, false);
+            queue.decide(id, false, "system");
             queue.resume(task.id);
             return approval.decision === 1;
           }
           await Bun.sleep(100);
         }
-        queue.decide(id, false);
+        queue.decide(id, false, "system");
         queue.resume(task.id);
         return false;
       });

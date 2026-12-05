@@ -2,7 +2,7 @@ import { closeSync, openSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { dataDirectory, privateDirectory, privateFile, projectRoot, serviceKey, servicePort } from "./runtime-paths.ts";
-import type { Task, PendingApproval } from "./task-queue.ts";
+import type { Task, PendingApproval, ApprovalEvent } from "./task-queue.ts";
 
 export function createServiceClient() {
   const key = serviceKey();
@@ -55,6 +55,7 @@ export function createServiceClient() {
     tasks: () => request<Task[]>("/tasks"),
     task: (id: string) => request<{ task: Task; events: { id: number; text: string }[] }>("/tasks/" + id),
     approvals: () => request<PendingApproval[]>("/approvals"),
+    approvalEvents: (after?: number) => request<{ cursor: number; events: ApprovalEvent[] }>("/approval-events" + (after === undefined ? "" : "?after=" + after)),
     decide: (id: string, accepted: boolean) => request("/approvals/" + id, { accepted }),
     submit: (question: string, kind: "ask" | "reset" = "ask", parentId?: string) =>
       request<Task>("/tasks", { id: crypto.randomUUID(), question, kind, parentId }),

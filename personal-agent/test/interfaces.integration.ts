@@ -4,6 +4,8 @@ import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Database } from "bun:sqlite";
+import { PassThrough } from "node:stream";
+import { CliInput } from "../src/cli-input.ts";
 import { openTaskQueue } from "../src/task-queue.ts";
 import { acceptTelegramUpdate, type TelegramApi } from "../src/interfaces/telegram.ts";
 
@@ -31,6 +33,7 @@ process.env.GATEWAY_URL = String(model.url);
 process.env.GATEWAY_KEY = crypto.randomUUID();
 const { startAgentService } = await import("../src/service.ts");
 const { openMemory } = await import("../src/memory.ts");
+const { config } = await import("../src/config.ts");
 const { requireApproval, SandboxFatalError } = await import("../src/security.ts");
 const key = crypto.randomUUID();
 const queue = openTaskQueue(directory);
@@ -68,6 +71,38 @@ try {
   } }, owner);
   await Bun.sleep(100);
   assert.equal(modelCalls, 0);
+  // Достигнутый лимит не блокирует /reset, в том числе вставленный в CLI.
+  const originalLimit = config.maxTokensUsed;
+  config.maxTokensUsed = 100000;
+  const seed = openMemory(join(directory, "dialogue.sqlite"));
+  seed.save({ history: [{ role: "system", content: "test" }], tokensUsed: 108030, activeTurns: [] },
+    { id: "before-reset", messages: [{ role: "user", content: "Архив до сброса" }, { role: "assistant", content: "Сохранено" }] });
+  seed.close();
+  const limited = await api("/tasks", { id: crypto.randomUUID(), question: "Ещё вопрос", kind: "ask" });
+  await until(() => queue.get(limited.data.id)?.status === "completed");
+  assert.match(queue.get(limited.data.id)!.result!, /Лимит токенов/);
+  const beforeReset = modelCalls;
+  const source = new PassThrough(), output = new PassThrough();
+  const input = new CliInput(source, output, true);
+  const pending = input.nextMessage();
+  source.write("\x1b[200~/reset\n\x1b[201~\r");
+  const command = (await pending)!.trim();
+  const reset = await api("/tasks", { id: crypto.randomUUID(), question: command, kind: !input.literalMessage && command === "/reset" ? "reset" : "ask" });
+  input.close();
+  await until(() => queue.get(reset.data.id)?.status === "completed");
+  assert.equal(queue.get(reset.data.id)!.kind, "reset");
+  assert.match(queue.get(reset.data.id)!.result!, /Начат новый диалог/);
+  assert.equal(modelCalls, beforeReset, "Reset не вызывает модель даже при исчерпанном лимите");
+  const cleared = openMemory(join(directory, "dialogue.sqlite"));
+  assert.equal(cleared.state?.tokensUsed, 0);
+  assert.equal(cleared.state?.history.length, 1);
+  assert.ok(cleared.getTurn("before-reset"), "Долговременный архив сохраняется");
+  cleared.close();
+  const resumed = await api("/tasks", { id: crypto.randomUUID(), question: "После сброса" });
+  await until(() => queue.get(resumed.data.id)?.status === "completed");
+  assert.ok(modelCalls > beforeReset, "После reset вопросы снова доходят до шлюза");
+  config.maxTokensUsed = originalLimit;
+  console.log("✓ Вставленный /reset проходит при лимите 108030: счётчик обнулён без LLM, архив сохранён, работа продолжается");
   acceptTelegramUpdate(queue, { update_id: 2, message: {
     from: { id: owner }, chat: { id: owner, type: "private" }, text: "Мой проект — Северный маяк",
   } }, owner);

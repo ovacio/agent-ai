@@ -83,6 +83,34 @@ try {
   other.close();
 }
 
+// Полное описание должно прийти раньше кнопок, включая повтор после ошибки первой части.
+{
+  const partsQueue = openTaskQueue(mkdtempSync(join(tmpdir(), "approval-parts-")));
+  try {
+    const task = partsQueue.enqueue({ id: crypto.randomUUID(), channel: "cli", question: "Запись длинного файла" });
+    partsQueue.claim();
+    partsQueue.requestApproval(task.id, { action: "write_file", details: JSON.stringify({ path: "test.txt", content: "текст ".repeat(1500) }) }, owner);
+    const head = partsQueue.nextOutgoing()!;
+    assert.ok(!JSON.parse(head.payload).reply_markup);
+    partsQueue.deliveryFailed(head.id, 100);
+    assert.equal(partsQueue.nextOutgoing(), null, "Кнопки не обгоняют неотправленное описание");
+    partsQueue.outgoing("independent-reminder", owner, "Не связано с подтверждением");
+    const independent = partsQueue.nextOutgoing()!;
+    assert.match(independent.payload, /Не связано/);
+    partsQueue.delivered(independent.id);
+    await Bun.sleep(120);
+    const parts: { text: string; reply_markup?: unknown }[] = [];
+    for (let item; (item = partsQueue.nextOutgoing());) {
+      parts.push(JSON.parse(item.payload));
+      partsQueue.delivered(item.id);
+    }
+    assert.ok(parts.length > 1);
+    assert.ok(parts.at(-1)!.reply_markup);
+    assert.ok(parts.slice(0, -1).every((part) => !part.reply_markup));
+    assert.ok(parts.map((part) => part.text).join("").includes("текст ".repeat(1500)));
+  } finally { partsQueue.close(); }
+}
+
 // Ошибки транспорта Telegram не содержат токен даже при сетевой ошибке.
 const originalFetch = globalThis.fetch;
 const secret = "123456:private-telegram-token-0123456789";
