@@ -18,6 +18,7 @@ export interface ArchivedTurn {
 
 export interface Memory {
   readonly state: DialogueState | undefined;
+  getTurn(id: string): ArchivedTurn | undefined;
   save(next: DialogueState, turn?: ArchivedTurn): void;
   recall(question: string, activeTurns: string[]): Promise<{
     records: string[];
@@ -154,6 +155,10 @@ export function openMemory(path: string): Memory {
 
   return {
     get state() { return state && structuredClone(state); },
+    getTurn(id) {
+      const row = db.query<{ messages: string }, [string]>("SELECT messages FROM turns WHERE id=?").get(id);
+      return row ? { id, messages: JSON.parse(row.messages) } : undefined;
+    },
     save(next, turn) {
       write(next, turn);
       revision++;

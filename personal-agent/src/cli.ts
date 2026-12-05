@@ -1,30 +1,12 @@
 // Окно терминала, через которое вы общаетесь с агентом.
 
 import { CliInput } from "./cli-input.ts";
-import { createAgent } from "./agent.ts";
-import { openMemory } from "./memory.ts";
-import { tools } from "./tools/index.ts";
-import { shellName } from "./tools/shell.ts";
+import { prepareAgentContext } from "./agent-context.ts";
+import { createServiceClient } from "./service-client.ts";
 import { config } from "./config.ts";
-import { join } from "node:path";
-import { existsSync, readFileSync } from "node:fs";
 import { findSkills } from "./tools/skills.ts";
-import { connectAllMcp, stopAllMcp } from "./tools/mcp.ts";
-import { sandbox } from "./sandbox/index.ts";
-import { SandboxFatalError, setApprovalHandler } from "./security.ts";
-
-// Ключи провайдера и административные секреты принадлежат только шлюзу.
-if (process.env.GIGACHAT_CREDENTIALS || process.env.LITELLM_MASTER_KEY || process.env.POSTGRES_PASSWORD) {
-  console.error("Перенесите GIGACHAT_CREDENTIALS, LITELLM_MASTER_KEY и POSTGRES_PASSWORD в gateway.env.");
-  process.exit(1);
-}
-
-try {
-  await sandbox.assertReady();
-} catch (error) {
-  console.error((error as Error).message);
-  process.exit(1);
-}
+import { SandboxFatalError } from "./security.ts";
+import type { PendingApproval } from "./task-queue.ts";
 
 // Цвета в терминале
 const terminalText = (text: string) => text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
@@ -34,48 +16,11 @@ const cyan = (text: string) => "\x1b[96m" + terminalText(text) + "\x1b[0m";
 const red = (text: string) => "\x1b[91m" + terminalText(text) + "\x1b[0m";
 const orange = (text: string) => "\x1b[38;5;208m" + terminalText(text) + "\x1b[0m";
 
-const agentsPath = join(process.cwd(), "AGENTS.md");
-const agentsText = existsSync(agentsPath)
-  ? readFileSync(agentsPath, "utf8")
-  : "";
-const skills = await findSkills();
-const skillsText = skills
-  .map((s) => "- " + s.name + ": " + s.description)
-  .join("\n");
 const mcpMessages: string[] = [];
-let mcpTools;
-try {
-  mcpTools = await connectAllMcp((text) => mcpMessages.push(text));
-} catch (error) {
-  console.error((error as Error).message);
-  process.exit(1);
-}
-
-// Инструкция для модели — кто она и как себя вести
-const systemPrompt = `Ты — персональный ассистент-агент.
-Ты работаешь в папке ${config.workspace}, терминал: ${shellName}.
-Команды и файлы доступны только в одноразовой песочнице без сети в отдельной ВМ.
-Вызовы внешних API, запуск программ на хосте и обход шлюза запрещены.
-Shell-команды и изменения файлов требуют подтверждения человека в CLI.
-Используй инструменты, чтобы читать и менять файлы и выполнять команды.
-Прежде чем менять файл, прочитай его. Отвечай кратко, на языке пользователя.
-${agentsText ? "Инструкции проекта из AGENTS.md:\n" + agentsText : ""}
-Доступные навыки. Если задача подходит под навык, сначала вызови load_skill с его именем и делай по инструкции:
-${skillsText}`;
-
-let memory;
-try {
-  memory = openMemory(join(import.meta.dir, "..", ".agent-memory", "dialogue.sqlite"));
-} catch (error) {
-  console.error(red("Не удалось открыть память: " + (error as Error).message));
-  stopAllMcp();
-  process.exit(1);
-}
-
-const agent = createAgent(
-  [...tools, ...mcpTools], systemPrompt, (text) => console.log(gray("  " + text)),
-  undefined, memory,
-);
+let context;
+try { context = await prepareAgentContext((text) => mcpMessages.push(text)); }
+catch (error) { console.error((error as Error).message); process.exit(1); }
+const service = createServiceClient();
 
 const banner = [
   ` ██▓███  ▓█████  ██▀███    ██████  ▒█████   ███▄    █  ▄▄▄       ██▓        ▄▄▄        ▄████ ▓█████  ███▄    █ ▄▄▄█████▓
@@ -92,6 +37,7 @@ const banner = [
   "папка: " + config.workspace,
   "песочница: отдельная ВМ agent-sandbox · сеть отключена · UID 10001",
   "/skills — навыки · /reset — заново · /exit — выйти",
+  "/tasks · /task ID · /continue ID текст · /approvals · /approve ID",
   "Вставка: Enter отправляет весь текст · /paste … /send — многострочный ввод",
 ];
 
@@ -120,15 +66,40 @@ for (const message of mcpMessages) {
 
 console.log("");
 
-const input = new CliInput(process.stdin, process.stdout, Boolean(process.stdin.isTTY && process.stdout.isTTY));
-setApprovalHandler(async ({ action, details }) => {
-  // Пайп, CI и ответ модели не могут одобрять опасные действия.
-  if (!process.stdin.isTTY || !process.stdout.isTTY) return false;
-  const preview = details.replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
-    (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
-  console.log(orange("Подтверждение: " + action) + "\n" + preview);
-  return input.confirm();
-});
+const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+const input = new CliInput(process.stdin, process.stdout, interactive);
+const confirm = async (approval: PendingApproval) => {
+  console.log(orange("Подтверждение для задачи " + approval.task_id + ": " + approval.action));
+  console.log(terminalText(approval.details));
+  const accepted = await input.confirm();
+  try { await service.decide(approval.id, accepted); }
+  catch (error) { console.log(gray((error as Error).message)); }
+};
+
+const waitForTask = async (id: string) => {
+  let lastEvent = 0;
+  const shown = new Set<string>();
+  console.log(gray("Задача: " + id));
+  while (!input.isClosed || !interactive) {
+    const { task, events } = await service.task(id);
+    for (const event of events.filter(({ id }) => id > lastEvent)) {
+      console.log(gray("  " + event.text));
+      lastEvent = event.id;
+    }
+    if (["completed", "failed", "interrupted"].includes(task.status)) {
+      console.log("\n" + cyan("агент › ") + terminalText(task.result || "") + "\n");
+      return;
+    }
+    // Подтверждение задачи из Telegram может разблокировать общую очередь.
+    for (const approval of await service.approvals()) {
+      if (!shown.has(approval.id)) {
+        shown.add(approval.id);
+        await confirm(approval);
+      }
+    }
+    await Bun.sleep(250);
+  }
+};
 
 try {
   while (true) {
@@ -147,13 +118,41 @@ try {
 
     if (text !== "") {
       try {
-        if (!input.literalMessage && text === "/reset") {
-          agent.reset();
-          console.log(gray("Начат новый диалог. Долговременная память сохранена.\n"));
+        await service.ensureStarted();
+        if (!input.literalMessage && text === "/tasks") {
+          for (const task of await service.tasks()) {
+            console.log(gray(task.id + " · " + task.status + " · " + task.question.slice(0, 80)));
+          }
           continue;
         }
-        const answer = await agent.ask(text);
-        console.log("\n" + cyan("агент › ") + terminalText(answer) + "\n");
+        if (!input.literalMessage && text === "/approvals") {
+          const approvals = await service.approvals();
+          for (const approval of approvals) {
+            console.log(gray(approval.id + " · задача " + approval.task_id + " · " + approval.action));
+            console.log(terminalText(approval.details));
+          }
+          if (!approvals.length) console.log(gray("Ожидающих подтверждений нет."));
+          continue;
+        }
+        const approve = !input.literalMessage && /^\/approve\s+([a-f0-9-]{36})$/.exec(text);
+        if (approve) {
+          const approval = (await service.approvals()).find(({ id }) => id === approve[1]);
+          if (approval) await confirm(approval);
+          else console.log(gray("Подтверждение не найдено или уже закрыто."));
+          continue;
+        }
+        const view = !input.literalMessage && /^\/task\s+([a-f0-9-]{36})$/.exec(text);
+        if (view) {
+          const { task } = await service.task(view[1]);
+          console.log(gray(task.id + " · " + task.status));
+          console.log(terminalText(task.result || task.question));
+          continue;
+        }
+        const continuation = !input.literalMessage && /^\/continue\s+([a-f0-9-]{36})\s+([\s\S]+)$/.exec(text);
+        const task = await service.submit(continuation ? continuation[2] : text,
+          !input.literalMessage && text === "/reset" ? "reset" : "ask",
+          continuation ? continuation[1] : undefined);
+        await waitForTask(task.id);
       } catch (error) {
         console.log(red("Ошибка: " + (error as Error).message) + "\n");
         if (error instanceof SandboxFatalError) {
@@ -165,7 +164,6 @@ try {
   }
 } finally {
   input.close();
-  memory.close();
-  stopAllMcp();
+  context.close();
 }
 console.log(gray("Пока!"));

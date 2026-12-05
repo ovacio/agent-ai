@@ -107,6 +107,8 @@ export class CliInput {
     return new Promise((resolve) => { this.pending = { kind, resolve }; });
   }
 
+  get isClosed() { return this.closed; }
+
   nextMessage(): Promise<string | undefined> {
     if (!this.interactive && this.closed && !this.pipeRead) {
       this.pipeRead = true;

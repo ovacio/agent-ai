@@ -137,13 +137,13 @@ export const createAgent = (
     }
   };
 
-  const ask = (question: string) => exclusive(async () => {
+  const ask = (question: string, turnId: string = crypto.randomUUID()) => exclusive(async () => {
     await verifySandbox();
     recoverInterruptedTurn();
     if (tokensUsed >= config.maxTokensUsed) return limitMessage(tokensUsed);
 
     const userMessage: Message = { role: "user", content: question };
-    save([...history, userMessage], tokensUsed, [...activeTurns, crypto.randomUUID()]);
+    save([...history, userMessage], tokensUsed, [...activeTurns, turnId]);
     let records: string[] = [];
     if (memory) {
       const recalled = await memory.recall(question, activeTurns);

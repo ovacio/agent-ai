@@ -1,0 +1,93 @@
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Database } from "bun:sqlite";
+import { openTaskQueue, splitMessage } from "../src/task-queue.ts";
+import { acceptTelegramUpdate, TelegramApi } from "../src/interfaces/telegram.ts";
+import { serviceKey } from "../src/runtime-paths.ts";
+
+const owner = 123456789;
+const directory = mkdtempSync(join(tmpdir(), "interfaces-"));
+const queue = openTaskQueue(directory);
+const other = openTaskQueue(directory);
+const message = (update: number, from: number, text: string, type = "private") => ({
+  update_id: update, message: { from: { id: from }, chat: { id: from, type }, text },
+});
+
+try {
+  acceptTelegramUpdate(queue, message(1, owner + 1, "Прочитай память"), owner);
+  acceptTelegramUpdate(queue, message(2, owner, "Прочитай память", "group"), owner);
+  assert.equal(queue.list().length, 0, "Чужой аккаунт и группы не создают задач");
+  const update = message(3, owner, "Мой проект — Северный маяк");
+  acceptTelegramUpdate(queue, update, owner);
+  acceptTelegramUpdate(queue, update, owner);
+  assert.equal(queue.list().length, 1, "Повтор update_id не создаёт вторую задачу");
+  assert.equal(queue.state("telegram.offset:default"), "4");
+  const first = queue.list()[0];
+  const second = queue.enqueue({ id: crypto.randomUUID(), channel: "cli", question: "Продолжи проект", parentId: first.id });
+  assert.equal(queue.claim()?.id, first.id);
+  assert.equal(other.claim(), null, "Два клиента не запускают задачи одновременно");
+  const approval = queue.requestApproval(first.id, { action: "write_file", details: '{"path":"note.txt","content":"точный текст"}' }, owner);
+  acceptTelegramUpdate(queue, { update_id: 4, callback_query: {
+    id: "foreign", from: { id: owner + 1 },
+    message: { chat: { id: owner, type: "private" } }, data: "yes:" + approval,
+  } }, owner);
+  assert.equal(queue.approval(approval)?.decision, null);
+  acceptTelegramUpdate(queue, { update_id: 5, callback_query: {
+    id: "own", from: { id: owner },
+    message: { chat: { id: owner, type: "private" } }, data: "yes:" + approval,
+  } }, owner);
+  assert.equal(queue.approval(approval)?.decision, 1);
+  assert.equal(queue.decide(approval, true), false, "Согласие одноразовое");
+  queue.finish(first.id, "completed", "Готово", owner);
+  assert.equal(other.claim()?.id, second.id);
+  const expired = queue.requestApproval(second.id, { action: "shell", details: "{}" });
+  const db = new Database(join(directory, "tasks.sqlite"));
+  db.run("UPDATE approvals SET expires_at=0 WHERE id=?", [expired]);
+  db.close();
+  assert.equal(queue.decide(expired, true), false, "Истёкшее согласие не разрешает действие");
+  queue.finish(second.id, "failed", "Отказ");
+
+  queue.acquireRuntime("one");
+  assert.throws(() => other.acquireRuntime("two"), /уже запущен/);
+  queue.releaseRuntime("one");
+  other.acquireRuntime("two");
+  other.releaseRuntime("two");
+  queue.putState("runtime", JSON.stringify({ pid: 99999999, instance: "dead-process" }));
+  queue.acquireRuntime("after-crash");
+  queue.releaseRuntime("after-crash");
+
+  const pieces = splitMessage("🙂".repeat(5000));
+  assert.ok(pieces.every((piece) => piece.length <= 3500));
+  assert.equal(pieces.join(""), "🙂".repeat(5000));
+  assert.ok(pieces.every((piece) => !/[\uD800-\uDBFF]$/.test(piece)));
+
+  const pending = queue.nextOutgoing()!;
+  queue.deliveryFailed(pending.id, 10);
+  await Bun.sleep(20);
+  assert.equal(queue.nextOutgoing()!.id, pending.id);
+  queue.delivered(pending.id);
+  assert.notEqual(queue.nextOutgoing()?.id, pending.id);
+  const longId = crypto.randomUUID();
+  queue.enqueue({ id: longId, channel: "cli", question: "a".repeat(65536) });
+  assert.equal(queue.get(longId)?.question.length, 65536);
+  assert.throws(() => queue.enqueue({ id: crypto.randomUUID(), channel: "cli", question: "a".repeat(65537) }));
+  const count = queue.list().length;
+  acceptTelegramUpdate(queue, update, owner, "another-bot");
+  assert.equal(queue.list().length, count + 1, "Новый бот имеет собственную область update_id");
+  assert.equal(serviceKey(directory), serviceKey(directory));
+  console.log("✓ Интерфейсы: владелец, приватный чат, дедупликация, FIFO, согласия, блокировка процесса и доставка");
+} finally {
+  queue.close();
+  other.close();
+}
+
+// Ошибки транспорта Telegram не содержат токен даже при сетевой ошибке.
+const originalFetch = globalThis.fetch;
+const secret = "123456:private-telegram-token-0123456789";
+try {
+  globalThis.fetch = (async () => { throw new Error("https://api.telegram.org/bot" + secret); }) as unknown as typeof fetch;
+  await assert.rejects(new TelegramApi(secret).call("getMe", {}), (error: unknown) =>
+    error instanceof Error && !error.message.includes(secret) && /Telegram API/.test(error.message));
+} finally { globalThis.fetch = originalFetch; }
