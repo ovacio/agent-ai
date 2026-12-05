@@ -3,11 +3,14 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { calendarTools } from "../src/tools/calendar.ts";
+import { IntegrationGateway } from "../src/integrations/gateway.ts";
 
 process.env.WORKSPACE = mkdtempSync(join(tmpdir(), "gateway-test-"));
 process.env.GATEWAY_KEY = crypto.randomUUID();
 process.env.GATEWAY_TIMEOUT_MS = "2000";
 const requests: { path: string; model: string }[] = [];
+let lastTools: any[] = [];
 let reply = () => Response.json({
   choices: [{ message: { role: "assistant", content: "ответ" } }],
   usage: { total_tokens: 15, prompt_tokens: 10 },
@@ -19,6 +22,7 @@ const server = Bun.serve({
   async fetch(request) {
     assert.equal(request.headers.get("authorization"), "Bearer " + process.env.GATEWAY_KEY);
     const body = await request.json();
+    lastTools = body.tools ?? [];
     if (new URL(request.url).pathname.endsWith("/embeddings")) {
       assert.equal(body.encoding_format, undefined, "GigaChat отклоняет encoding_format");
     }
@@ -33,6 +37,17 @@ const { config } = await import("../src/config.ts");
 const { compactHistory } = await import("../src/compact.ts");
 const message = { role: "user", content: "пример" };
 try {
+  const definitions = calendarTools(new IntegrationGateway({ origin: "http://127.0.0.1", token: crypto.randomUUID() })).map((tool) => ({ type: "function", function: { name: tool.name, description: tool.description, parameters: tool.parameters } }));
+  await askModel([message], definitions);
+  const checkTypes = (node: any) => {
+    if (!node || typeof node !== "object") return;
+    if (Object.hasOwn(node, "type")) assert.equal(typeof node.type, "string", "GigaChat требует строковый type, даже для необязательных календарных инструментов");
+    for (const value of Object.values(node)) if (Array.isArray(value)) value.forEach(checkTypes); else checkTypes(value);
+  };
+  checkTypes(lastTools);
+  assert.equal(lastTools[1].function.parameters.properties.reminderMinutes.nullable, true);
+  assert.equal(lastTools[2].function.parameters.properties.changes.properties.location.nullable, true);
+  requests.length = 0; // Отдельная проверка схем не меняет счётчик маршрутов ниже.
   assert.equal((await askModel([message], [])).tokens, 15);
   config.keepMessages = 1;
   await compactHistory([{ role: "system", content: "" }, message, message]);
@@ -69,6 +84,8 @@ try {
   }
   reply = () => Response.json({ error: { message: "Budget exceeded" } }, { status: 400 });
   await assert.rejects(askModel([message], []), /Исчерпан бюджет/);
+  reply = () => Response.json({ error: { message: "Field 'properties.reminderMinutes.type' is of a wrong type. Expected: stringValue, actual: arrayValue PRIVATE_CANARY" } }, { status: 500 });
+  await assert.rejects(askModel([message], []), (error: Error) => error.message.includes("описание параметров инструмента") && !error.message.includes("PRIVATE_CANARY"));
   reply = () => Response.json({ error: { message: "Budget has been exceeded!" } }, { status: 422 });
   await assert.rejects(askModel([message], []), /Исчерпан бюджет/);
   await assert.rejects(embedTexts(["текст"]), /Исчерпан бюджет/);

@@ -1,4 +1,4 @@
-import { createInterface, type Interface } from "node:readline";
+import { clearLine, createInterface, cursorTo, type Interface } from "node:readline";
 import { PassThrough, type Readable, type Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 
@@ -101,13 +101,31 @@ export class CliInput {
     if (this.pending) throw new Error("CLI уже ожидает ввод");
     if (this.closed) return Promise.resolve(undefined);
     if (this.interactive) {
+      this.lines.setPrompt("");
       this.lines.write(null, { ctrl: true, name: "u" });
-      this.output.write(prompt);
+      this.lines.setPrompt(prompt);
+      cursorTo(this.output, 0);
+      clearLine(this.output, 0);
+      this.lines.prompt();
     }
     return new Promise((resolve) => { this.pending = { kind, resolve }; });
   }
 
   get isClosed() { return this.closed; }
+
+  get canShowNotification(): boolean {
+    return this.pending?.kind === "message" && !this.pasting && !this.pasted && !this.manual;
+  }
+
+  showNotification(text: string): void {
+    if (!this.canShowNotification) return;
+    if (this.interactive) {
+      clearLine(this.output, 0);
+      cursorTo(this.output, 0);
+    }
+    this.output.write(text + "\n");
+    if (this.interactive) this.lines.prompt(true);
+  }
 
   nextMessage(): Promise<string | undefined> {
     if (!this.interactive && this.closed && !this.pipeRead) {

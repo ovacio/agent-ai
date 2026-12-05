@@ -5,6 +5,9 @@
 Пошаговая проверка и объяснение для защиты: [инструкция](notes/llm-gateway-guide.md).
 Одна метрика для дашборда — [токены за час по маршрутам](gateway/tokens-per-hour.sql).
 Готовый дашборд Grafana и объяснение MCP, ВМ, Bun и pgAdmin: [инструкция](notes/architecture-and-dashboard.md).
+Личный Google Calendar: чтение, создание, изменение и удаление событий с подтверждением, уведомления Google и напоминания в CLI — [подключение, проверки и объяснение](notes/google-calendar-guide.md).
+
+Внешний календарь: поиск и чтение расписания любой группы, преподавателя или аудитории ТГУ inTime за 1–31 день, время по Томску — [инструкция и проверка](notes/tsu-intime-guide.md). Личная группа определяется из диалога при первом запросе и сохраняется после подтверждения; заранее задавать её в коде не нужно. Проверка без модели: `bun run external-calendar:check find group 972302`. В агенте: «Какая пара у группы 972302 завтра в 20:15?». Настройка — `external-calendar.json`, инструменты — `external_calendar__find` и `external_calendar__list_events`.
 
 ```text
 Приложение → LiteLLM на localhost:4000 → GigaChat API (диалог, сжатие)

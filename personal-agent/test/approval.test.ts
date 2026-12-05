@@ -10,6 +10,26 @@ function terminal(interactive = true) {
 }
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+// Одно приглашение при старте и каждом новом ожидании, включая подтверждение.
+{
+  const t = terminal();
+  try {
+    for (const text of ["первый вопрос", "", "следующий вопрос"]) {
+      const before = t.shown().length;
+      const pending = t.input.nextMessage();
+      assert.equal(t.shown().slice(before).split("вы › ").length - 1, 1);
+      t.source.write(text + "\r");
+      assert.equal(await pending, text);
+    }
+    const before = t.shown().length;
+    const approval = t.input.confirm();
+    assert.equal(t.shown().slice(before).split("Введите «да»").length - 1, 1);
+    assert.ok(!t.shown().slice(before).includes("вы › "));
+    t.source.write("нет\r");
+    assert.equal(await approval, false);
+  } finally { t.input.close(); }
+}
+
 // Настоящий readline: разделённые маркеры, UTF-8, пустые строки и завершающий LF.
 {
   const t = terminal();
@@ -79,6 +99,33 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
     t.source.end();
     assert.equal(await pending, "вопрос\n\nкоманда\nда\n");
     assert.equal(await t.input.nextMessage(), undefined);
+  } finally { t.input.close(); }
+}
+// Напоминание сохраняет набранный вопрос и не попадает в подтверждение.
+{
+  const t = terminal();
+  try {
+    assert.equal(t.input.canShowNotification, false);
+    const question = t.input.nextMessage();
+    t.source.write("мой черновик");
+    assert.equal(t.input.canShowNotification, true);
+    t.input.showNotification("Пора проверить календарь");
+    t.source.write("\r");
+    assert.equal(await question, "мой черновик");
+    assert.ok(t.shown().includes("Пора проверить календарь"));
+
+    const approval = t.input.confirm();
+    assert.equal(t.input.canShowNotification, false);
+    t.input.showNotification("Скрыто во время подтверждения");
+    assert.ok(!t.shown().includes("Скрыто во время подтверждения"));
+    t.source.write("да\r");
+    assert.equal(await approval, true);
+
+    const pasted = t.input.nextMessage();
+    t.source.write("\x1b[200~несколько\nстрок");
+    assert.equal(t.input.canShowNotification, false);
+    t.source.write("\x1b[201~\r");
+    assert.equal(await pasted, "несколько\nстрок");
   } finally { t.input.close(); }
 }
 console.log("✓ CLI: многострочная вставка, /paste, один prompt, свежее подтверждение и отказ при EOF/пайпе");

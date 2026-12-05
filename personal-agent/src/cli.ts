@@ -6,6 +6,7 @@ import { createServiceClient } from "./service-client.ts";
 import { config } from "./config.ts";
 import { findSkills } from "./tools/skills.ts";
 import { SandboxFatalError } from "./security.ts";
+import { reminderLabel, startReminderLoop } from "./integrations/reminders.ts";
 import type { PendingApproval } from "./task-queue.ts";
 
 // Цвета в терминале
@@ -21,6 +22,7 @@ let context;
 try { context = await prepareAgentContext((text) => mcpMessages.push(text)); }
 catch (error) { console.error((error as Error).message); process.exit(1); }
 const service = createServiceClient();
+const { personalCalendar, externalCalendar, reminders } = context;
 
 const banner = [
   ` ██▓███  ▓█████  ██▀███    ██████  ▒█████   ███▄    █  ▄▄▄       ██▓        ▄▄▄        ▄████ ▓█████  ███▄    █ ▄▄▄█████▓
@@ -36,7 +38,7 @@ const banner = [
   "модель: " + config.model,
   "папка: " + config.workspace,
   "песочница: отдельная ВМ agent-sandbox · сеть отключена · UID 10001",
-  "/skills — навыки · /reset — заново · /exit — выйти",
+  "/skills — навыки · /reminders — напоминания · /reset — заново · /exit — выйти",
   "/tasks · /task ID · /continue ID текст · /approvals · /approve ID",
   "Вставка: Enter отправляет весь текст · /paste … /send — многострочный ввод",
 ];
@@ -64,10 +66,18 @@ for (const message of mcpMessages) {
   console.log("  " + gray(message));
 }
 
+console.log(gray(personalCalendar ? "  Google Calendar: подключён · изменения после подтверждения · " + personalCalendar.calendarInfo.timeZone : "  Google Calendar: не подключён (см. notes/google-calendar-guide.md)"));
+console.log(gray(externalCalendar ? "  ТГУ inTime: подключён · только чтение · Asia/Tomsk · " + (externalCalendar.externalCalendarInfo.groupName ? "ваша группа: " + externalCalendar.externalCalendarInfo.groupName : "личная группа ещё не указана — спрошу при запросе расписания") : "  ТГУ inTime: не подключён (нет external-calendar.json)"));
+
 console.log("");
 
 const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
 const input = new CliInput(process.stdin, process.stdout, interactive);
+const stopReminders = startReminderLoop(reminders, (reminder) => {
+  input.showNotification(orange("⏰ Напоминание: " + reminder.text) +
+    gray("\n  На: " + reminderLabel(reminder)));
+}, () => input.canShowNotification,
+  () => input.showNotification(red("Очередь напоминаний недоступна. Проверьте .local и перезапустите CLI.")));
 const confirm = async (approval: PendingApproval) => {
   console.log(orange("Подтверждение для задачи " + approval.task_id + ": " + approval.action));
   console.log(terminalText(approval.details));
@@ -118,6 +128,16 @@ try {
 
     if (text !== "") {
       try {
+        if (!input.literalMessage && text === "/reminders") {
+          const result = reminders.list();
+          for (const reminder of result.reminders) {
+            console.log(gray(reminder.id + " · " + reminder.status + " · " +
+              reminderLabel(reminder) + " · " + reminder.text));
+          }
+          if (!result.reminders.length) console.log(gray("Напоминаний пока нет."));
+          if (result.truncated) console.log(gray("Показаны первые 100 записей."));
+          continue;
+        }
         await service.ensureStarted();
         if (!input.literalMessage && text === "/tasks") {
           for (const task of await service.tasks()) {
@@ -163,6 +183,7 @@ try {
     }
   }
 } finally {
+  stopReminders();
   input.close();
   context.close();
 }

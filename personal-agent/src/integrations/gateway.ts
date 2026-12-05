@@ -1,5 +1,8 @@
 // Доверенный шлюз внешних интеграций. Не является HTTP-прокси или LLM-шлюзом.
-// Пока реализован только локальный имитатор календаря; реальные аккаунты отключены.
+import { requireApproval } from "../security.ts";
+import { calendarEventId, parseCalendarUpdate, parseCalendarDraft, parseCalendarRange, type CalendarConnector } from "./calendar.ts";
+import { GoogleHttpError } from "./google-http.ts";
+import { parseDirectoryQuery, parseExternalRange, uuid, type ExternalCalendarConnector } from "./external-calendar.ts";
 export const BROKER_OPERATION = "calendar.list_events" as const;
 export type BrokerOperation = typeof BROKER_OPERATION;
 export type BrokerGrant = Readonly<{ operation: BrokerOperation; exchange: (request: unknown, signal?: AbortSignal) => Promise<object> }>;
@@ -16,9 +19,14 @@ function dateArgument(args: unknown): string {
 }
 
 export class IntegrationGateway {
-  #origin: string;
-  #token: string;
-  constructor(calendar: { origin: string; token: string }) {
+  #origin = "";
+  #token = "";
+  #calendar?: CalendarConnector;
+  #externalCalendar?: ExternalCalendarConnector;
+  #attempts = new Set<string>();
+  constructor(calendar: { origin: string; token: string } | { calendar: CalendarConnector } | { externalCalendar: ExternalCalendarConnector }) {
+    if ("externalCalendar" in calendar) { this.#externalCalendar = calendar.externalCalendar; return; }
+    if ("calendar" in calendar) { this.#calendar = calendar.calendar; return; }
     const url = new URL(calendar.origin);
     if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || url.pathname !== "/" ||
         url.username || url.password || url.search || url.hash ||
@@ -27,10 +35,93 @@ export class IntegrationGateway {
     this.#token = calendar.token;
   }
 
+  get calendarInfo() {
+    if (!this.#calendar) throw new Error("Личный календарь не подключён.");
+    return Object.freeze({ calendarId: this.#calendar.calendarId, timeZone: this.#calendar.timeZone });
+  }
+
+  async listCalendarEvents(args: unknown) {
+    const range = parseCalendarRange(args);
+    if (!this.#calendar) throw new Error("Личный календарь не подключён.");
+    return this.#calendar.listEvents(range);
+  }
+
+  get externalCalendarInfo() {
+    if (!this.#externalCalendar) throw new Error("Внешний календарь не подключён.");
+    return this.#externalCalendar.info;
+  }
+
+  async listExternalCalendarEvents(args: unknown) {
+    const range = parseExternalRange(args);
+    if (!this.#externalCalendar) throw new Error("Внешний календарь не подключён.");
+    return this.#externalCalendar.listEvents(range);
+  }
+
+  async findExternalCalendar(args: unknown) {
+    const query = parseDirectoryQuery(args);
+    if (!this.#externalCalendar) throw new Error("Внешний календарь не подключён.");
+    return this.#externalCalendar.find(query);
+  }
+
+  async rememberExternalGroup(args: unknown) {
+    if (!exact(args, ["id"]) || !uuid(args.id)) throw new Error("ТГУ: сохранение принимает только id группы из поиска. approved ничего не разрешает.");
+    const id = args.id;
+    if (!this.#externalCalendar) throw new Error("Внешний календарь не подключён.");
+    const before = this.externalCalendarInfo.groupId;
+    const group = await this.#externalCalendar.resolveGroup(id);
+    if (before === id) return { remembered: true, unchanged: true, group };
+    await requireApproval("tsu.remember_group — запомнить личную группу", { previousGroupId: before ?? null, group });
+    if (this.externalCalendarInfo.groupId !== before) throw new Error("ТГУ: личная группа уже изменилась. Проверьте профиль и подтвердите заново.");
+    this.#externalCalendar.saveGroup(group);
+    return { remembered: true, group };
+  }
+
+  async createCalendarEvent(args: unknown) {
+    const draft = parseCalendarDraft(args); // Собственная замороженная копия ДО await.
+    const info = this.calendarInfo;
+    const key = JSON.stringify({ ...draft, start: new Date(draft.start).toISOString(), end: new Date(draft.end).toISOString() });
+    if (this.#attempts.has(key)) throw new Error("Эта операция уже отправлялась в текущем сеансе. Проверьте календарь; автоматический повтор запрещён.");
+    const localTime = (time: string) => new Intl.DateTimeFormat("ru-RU", { timeZone: info.timeZone, dateStyle: "full", timeStyle: "long" }).format(new Date(time));
+    await requireApproval("calendar.create_event — создать событие Google Calendar", {
+      calendar: info.calendarId, timeZone: info.timeZone, title: draft.title,
+      start: draft.start, end: draft.end, localStart: localTime(draft.start), localEnd: localTime(draft.end),
+      ...(draft.location ? { location: draft.location } : {}), guests: "нет",
+      reminders: typeof draft.reminderMinutes === "number" ? `Google: за ${draft.reminderMinutes} мин.` : "выключены",
+    });
+    if (this.#attempts.has(key)) throw new Error("Создание этого события уже выполняется.");
+    this.#attempts.add(key);
+    const id = crypto.randomUUID().replaceAll("-", "");
+    try { return await this.#calendar!.createEvent(draft, id); }
+    catch { throw new Error("Создание события не подтверждено ответом Google. Исход может быть неизвестен; проверьте календарь перед новой попыткой. ID: " + id); }
+  }
+
+  async updateCalendarEvent(args: unknown) {
+    const { id, changes } = parseCalendarUpdate(args);
+    const info = this.calendarInfo;
+    const before = await this.#calendar!.getEvent(id);
+    if (before.event.allDay && changes.start) throw new Error("Перенос события на весь день в событие со временем не поддерживается.");
+    await requireApproval("calendar.update_event — изменить событие", { calendar: info.calendarId, timeZone: info.timeZone,
+      before: before.event, currentReminders: before.reminders, changes });
+    try { return await this.#calendar!.updateEvent(id, changes, before.etag); }
+    catch (error) { throw this.mutationError(error); }
+  }
+
+  async deleteCalendarEvent(args: unknown) {
+    const id = calendarEventId(args), info = this.calendarInfo;
+    const before = await this.#calendar!.getEvent(id);
+    await requireApproval("calendar.delete_event — удалить событие", { calendar: info.calendarId, timeZone: info.timeZone, event: before.event });
+    try { await this.#calendar!.deleteEvent(id, before.etag); return { deleted: true, id }; }
+    catch (error) { throw this.mutationError(error); }
+  }
+  private mutationError(error: unknown) {
+    if (error instanceof GoogleHttpError && error.status === 412) return new Error("Событие изменилось после просмотра. Операция не выполнена; прочитайте актуальные данные и подтвердите заново.");
+    return new Error("Google не подтвердил изменение/удаление. Исход может быть неизвестен; проверьте календарь. Автоматический повтор запрещён.");
+  }
+
   // Создаётся ядром после проверки локальной политики и подтверждения (если нужно).
   // Замыкание привязано к одной операции, точным аргументам и одному исполнению.
   grant(operation: BrokerOperation, args: unknown): BrokerGrant {
-    if (operation !== BROKER_OPERATION) throw denied();
+    if (operation !== BROKER_OPERATION || !this.#origin) throw denied();
     const date = dateArgument(args);
     let used = false;
     return Object.freeze({ operation, exchange: async (request: unknown, signal?: AbortSignal) => {
@@ -63,7 +154,6 @@ export class IntegrationGateway {
         chunks.push(value);
       }
       const text = Buffer.concat(chunks).toString("utf8");
-      // Даже отражённый API токен не попадает в канал MCP или сообщение об ошибке.
       if (text.includes(this.#token)) throw denied();
       const data = JSON.parse(text);
       if (!object(data) || !Array.isArray(data.events) || data.events.length > 50) throw denied();
