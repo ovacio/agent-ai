@@ -8,7 +8,7 @@ const root = fileURLToPath(new URL("../../", import.meta.url));
 export const mcpImages = Object.freeze({ time: "personal-agent-mcp-time:local", everything: "personal-agent-mcp-everything:local", probe: "personal-agent-mcp-probe:local" });
 export type McpImageName = keyof typeof mcpImages;
 
-function readSource(path: string): Buffer {
+function readSource(path: string, maximum = 2 * 1024 * 1024): Buffer {
   let parent = dirname(path);
   while (parent.length >= root.replace(/\/$/, "").length) {
     if (lstatSync(parent).isSymbolicLink()) throw new Error("Ссылка в пути контекста сборки запрещена");
@@ -17,7 +17,7 @@ function readSource(path: string): Buffer {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 2 * 1024 * 1024) throw new Error("Небезопасный файл контекста сборки");
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > maximum) throw new Error("Небезопасный файл контекста сборки");
     return readFileSync(fd);
   } finally { closeSync(fd); }
 }
@@ -54,6 +54,27 @@ export function mcpBuildFiles(name: McpImageName): Map<string, Buffer> {
     files.set("tsconfig.sandbox.json", readSource(join(root, "sandbox", "tsconfig.mcp.json")));
   }
   if ([...files.keys()].some((name) => name.startsWith("/") || name.split("/").includes("..") || name.includes("\\"))) throw new Error("Некорректный путь контекста");
+  return files;
+}
+
+export function skillBuildFiles(baseImage: string): Map<string, Buffer> {
+  const files = new Map<string, Buffer>([
+    ["Dockerfile", Buffer.from(`FROM ${baseImage}\nCOPY skills/ /skills/\nRUN chmod -R a-w /skills\n`)],
+    ["skills/.keep", Buffer.alloc(0)],
+  ]);
+  const folder = join(root, "skills");
+  const stat = lstatSync(folder, { throwIfNoEntry: false });
+  if (!stat) return files;
+  if (!stat.isDirectory()) throw new Error("Каталог исходников навыков должен быть обычной папкой");
+  for (const entry of readdirSync(folder, { withFileTypes: true })) {
+    if (entry.name.startsWith(".")) continue;
+    if (entry.isSymbolicLink()) throw new Error("Ссылки в каталоге исходников навыков запрещены");
+    if (!entry.isDirectory()) continue;
+    const path = join(folder, entry.name, "SKILL.md");
+    if (lstatSync(path, { throwIfNoEntry: false })) {
+      files.set("skills/" + entry.name + "/SKILL.md", readSource(path, 1024 * 1024));
+    }
+  }
   return files;
 }
 

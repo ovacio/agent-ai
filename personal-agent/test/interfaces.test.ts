@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { openTaskQueue, splitMessage } from "../src/task-queue.ts";
 import { acceptTelegramUpdate, TelegramApi } from "../src/interfaces/telegram.ts";
-import { serviceKey } from "../src/runtime-paths.ts";
 
 const owner = 123456789;
 const directory = mkdtempSync(join(tmpdir(), "interfaces-"));
@@ -42,6 +41,12 @@ try {
   assert.equal(queue.decide(approval, true), false, "Согласие одноразовое");
   queue.finish(first.id, "completed", "Готово", owner);
   assert.equal(other.claim()?.id, second.id);
+  const command = queue.requestApproval(second.id, { action: "shell", details: '{"command":"только в CLI"}' }, owner);
+  assert.equal(queue.pendingTelegramApproval(command), false);
+  assert.equal(queue.decide(command, true, "telegram"), false, "Telegram не подтверждает операцию из CLI");
+  assert.equal(queue.decide(command, true, "cli"), true);
+  assert.equal(queue.nextOutgoing()?.payload.includes("только в CLI"), false);
+  queue.resume(second.id);
   const expired = queue.requestApproval(second.id, { action: "shell", details: "{}" });
   const db = new Database(join(directory, "tasks.sqlite"));
   db.run("UPDATE approvals SET expires_at=0 WHERE id=?", [expired]);
@@ -76,7 +81,6 @@ try {
   const count = queue.list().length;
   acceptTelegramUpdate(queue, update, owner, "another-bot");
   assert.equal(queue.list().length, count + 1, "Новый бот имеет собственную область update_id");
-  assert.equal(serviceKey(directory), serviceKey(directory));
   console.log("✓ Интерфейсы: владелец, приватный чат, дедупликация, FIFO, согласия, блокировка процесса и доставка");
 } finally {
   queue.close();
@@ -87,7 +91,7 @@ try {
 {
   const partsQueue = openTaskQueue(mkdtempSync(join(tmpdir(), "approval-parts-")));
   try {
-    const task = partsQueue.enqueue({ id: crypto.randomUUID(), channel: "cli", question: "Запись длинного файла" });
+    const task = partsQueue.enqueue({ id: crypto.randomUUID(), channel: "telegram", question: "Запись длинного файла" });
     partsQueue.claim();
     partsQueue.requestApproval(task.id, { action: "write_file", details: JSON.stringify({ path: "test.txt", content: "текст ".repeat(1500) }) }, owner);
     const head = partsQueue.nextOutgoing()!;

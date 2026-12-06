@@ -61,17 +61,17 @@ try {
   console.log("✓ Контейнер Lima не получил GitHub-токены, файл доступа и сеть к API; отказ ВМ блокирует модель и GitHub");
 
   // Общая служба, которую используют CLI и Telegram, выполняет тот же набор инструментов.
-  const directory = mkdtempSync(join(tmpdir(), "github-service-")), serviceKey = crypto.randomUUID();
-  const service = startAgentService({ directory, key: serviceKey, port: 0, tools, systemPrompt: "GitHub test", ensureReady: () => box.assertReady() });
+  const directory = mkdtempSync(join(tmpdir(), "github-service-"));
+  const service = startAgentService({ directory, tools, systemPrompt: "GitHub test", ensureReady: () => box.assertReady() });
   try {
-    const response = await fetch(new URL("/tasks", service.url), { method: "POST", headers: { Authorization: "Bearer " + serviceKey, "Content-Type": "application/json" },
+    const response = await fetch("http://localhost/tasks", { unix: service.socket, method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: crypto.randomUUID(), question: "Проверь GitHub из CLI", kind: "ask" }), proxy: false });
     assert.equal(response.status, 200);
     const submitted = await response.json();
     const deadline = Date.now() + 30000;
     let task: any;
     while (Date.now() < deadline) {
-      const state = await fetch(new URL("/tasks/" + submitted.id, service.url), { headers: { Authorization: "Bearer " + serviceKey }, proxy: false });
+      const state = await fetch("http://localhost/tasks/" + submitted.id, { unix: service.socket, proxy: false });
       task = (await state.json()).task;
       if (task?.status === "completed" || task?.status === "failed") break;
       await Bun.sleep(50);

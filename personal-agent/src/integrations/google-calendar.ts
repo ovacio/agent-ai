@@ -1,5 +1,6 @@
 import { calendarText, calendarTimeZone, checkReminderResult, parseGoogleEvent, record, type CalendarConnector, type CalendarDraft, type CalendarEvent, type CalendarRange, type CalendarSchedule, type CalendarChanges, type CalendarSnapshot } from "./calendar.ts";
 import { GOOGLE_CALENDAR_SCOPE, GoogleHttp, GoogleHttpError, type GoogleCredentials } from "./google-http.ts";
+import { SandboxFatalError } from "../security.ts";
 
 export class GoogleCalendar implements CalendarConnector {
   readonly calendarId: string;
@@ -30,7 +31,10 @@ export class GoogleCalendar implements CalendarConnector {
       return token;
     })();
     try { return await this.#refreshing; }
-    catch { throw new Error("Google Calendar: не удалось обновить доступ. Проверьте сеть или выполните bun run calendar:connect."); }
+    catch (error) {
+      if (error instanceof SandboxFatalError) throw error;
+      throw new Error("Google Calendar: не удалось обновить доступ. Проверьте сеть или выполните bun run calendar:connect.");
+    }
     finally { this.#refreshing = undefined; }
   }
   #secrets(token: string) { return [token, this.#refreshToken, this.#credentials.clientSecret]; }

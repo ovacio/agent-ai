@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { IntegrationGateway } from "../src/integrations/gateway.ts";
-import { setApprovalHandler } from "../src/security.ts";
+import { runCheckedTool, SandboxFatalError, setApprovalHandler } from "../src/security.ts";
 import { googleFixture } from "./fixtures/google-calendar.ts";
 const fixture = googleFixture();
 const gateway = new IntegrationGateway({ calendar: fixture.connector() });
@@ -49,6 +49,16 @@ try {
   assert.deepEqual(await gateway.deleteCalendarEvent({ id: created.id }), { deleted: true, id: created.id });
   assert.equal(state.mutations.at(-1)!.method, "DELETE");
   assert.equal(state.events.some((event) => event.id === created.id), false);
+
+  const fresh = new IntegrationGateway({ calendar: fixture.connector() });
+  setApprovalHandler(async () => true);
+  const beforeRefresh = state.tokens.length;
+  const beforeWrite = state.writes.length;
+  await assert.rejects(runCheckedTool(async () => {
+    if (state.tokens.length > beforeRefresh) throw new SandboxFatalError("ВМ отключилась во время обновления OAuth");
+  }, () => fresh.createCalendarEvent(draft)), SandboxFatalError);
+  assert.equal(state.tokens.length, beforeRefresh + 1);
+  assert.equal(state.writes.length, beforeWrite, "После потери ВМ обновление токена не переходит к записи события");
   console.log("✓ Изменение/удаление: точное подтверждение, If-Match/412, отказ, защита аргументов и отсутствие повторов");
   console.log("✓ Уведомление Google: popup за заданное число минут и отключение через null; гости и целые серии запрещены");
 } finally { setApprovalHandler(async () => false); await fixture.api.stop(true); }

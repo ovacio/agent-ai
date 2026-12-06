@@ -1,4 +1,5 @@
 import { githubNumber, githubRepo, githubRef, githubSha } from "./github.ts";
+import { verifyToolExecution } from "../security.ts";
 
 export class GithubHttp {
   #api = "https://api.github.com";
@@ -10,6 +11,7 @@ export class GithubHttp {
     const http = new GithubHttp(); http.#api = http.#auth = url.origin; http.#timeout = timeout; return http;
   }
   async #json(url: URL, init: RequestInit, secrets: readonly string[], signal?: AbortSignal): Promise<unknown> {
+    await verifyToolExecution();
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), this.#timeout);
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {

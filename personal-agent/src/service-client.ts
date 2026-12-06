@@ -1,22 +1,29 @@
 import { closeSync, openSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
-import { dataDirectory, privateDirectory, privateFile, projectRoot, serviceKey, servicePort } from "./runtime-paths.ts";
+import { dataDirectory, localSocketInfo, privateDirectory, privateFile, projectRoot, serviceSocket } from "./runtime-paths.ts";
 import type { Task, PendingApproval, ApprovalEvent } from "./task-queue.ts";
 
+class ServiceUnavailableError extends Error {
+  constructor() { super("Общий процесс агента недоступен. Выполните bun run agent:serve."); }
+}
+
 export function createServiceClient() {
-  const key = serviceKey();
-  const origin = "http://127.0.0.1:" + servicePort();
+  const socket = serviceSocket();
   async function request<T>(path: string, body?: object): Promise<T> {
+    const info = localSocketInfo(socket);
+    if (!info) throw new ServiceUnavailableError();
+    if (info.mode & 0o077) throw new Error("Сокет общего процесса агента должен иметь права 600.");
     let response: Response;
     try {
-      response = await fetch(origin + path, {
+      response = await fetch("http://localhost" + path, {
+        unix: socket,
         method: body === undefined ? "GET" : "POST",
-        headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json" },
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: AbortSignal.timeout(5000), proxy: false, redirect: "error",
       });
-    } catch { throw new Error("Общий процесс агента недоступен. Выполните bun run agent:serve."); }
+    } catch { throw new ServiceUnavailableError(); }
     const data = await response.json();
     if (!response.ok) throw new Error(data?.error || "Подтверждение уже закрыто или истекло.");
     return data as T;
@@ -25,12 +32,11 @@ export function createServiceClient() {
     health: () => request<{ stopping: boolean }>("/health"),
     async ensureStarted() {
       try {
-        const health = await request<{ directory: string; halted: boolean; stopping: boolean }>("/health");
+        const health = await request<{ stopping: boolean }>("/health");
         if (health.stopping) throw new Error("Общий процесс завершает текущую задачу. Дождитесь остановки.");
-        if (health.directory !== dataDirectory) throw new Error("Этот порт занят агентом с другим каталогом данных.");
         return;
       } catch (error) {
-        if (!(error as Error).message.includes("недоступен")) throw error;
+        if (!(error instanceof ServiceUnavailableError)) throw error;
       }
       privateDirectory();
       const path = join(dataDirectory, "service.log");
@@ -45,10 +51,12 @@ export function createServiceClient() {
       for (let attempt = 0; attempt < 150; attempt++) {
         await Bun.sleep(200);
         try {
-          const health = await request<{ directory: string; halted: boolean; stopping: boolean }>("/health");
-          if (health.directory !== dataDirectory) throw new Error("Этот порт занят другим агентом.");
+          const health = await request<{ stopping: boolean }>("/health");
+          if (health.stopping) throw new Error("Общий процесс завершает текущую задачу. Дождитесь остановки.");
           return;
-        } catch { /* Процесс ещё загружает MCP. */ }
+        } catch (error) {
+          if (!(error instanceof ServiceUnavailableError)) throw error;
+        }
       }
       throw new Error("Общий процесс не запустился. Проверьте " + path + " и bun run agent:serve.");
     },

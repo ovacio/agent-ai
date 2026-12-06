@@ -3,6 +3,7 @@ import { calendarDate, calendarText, record } from "./calendar.ts";
 import { parseDirectoryQuery, uuid, parseExternalRange, parseIntimeConfig, type DirectoryQuery, type DirectoryKind, type DirectoryMatch, type ScheduleKind, type IntimeConfig, type ExternalCalendarConnector, type ExternalCalendarInfo, type ExternalEvent, type ExternalRange, type ExternalSchedule } from "./external-calendar.ts";
 import type { GroupProfile, SavedGroup } from "./external-calendar.ts";
 import { memoryGroupProfile } from "./tsu-profile.ts";
+import { verifyToolExecution } from "../security.ts";
 
 const API = "https://intime.tsu.ru";
 const DAY = 86400000;
@@ -75,6 +76,7 @@ export class TsuIntime implements ExternalCalendarConnector {
   }
 
   async #request(path: string, query: Record<string, string> = {}, maxBytes = 512 * 1024, signal?: AbortSignal): Promise<unknown> {
+    await verifyToolExecution();
     const url = new URL(path, this.#origin);
     url.search = new URLSearchParams(query).toString();
     const controller = new AbortController();

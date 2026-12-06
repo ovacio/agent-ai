@@ -24,6 +24,7 @@
     "test:sandbox:integration": "bun --no-env-file test/sandbox.integration.ts",
     "test:mcp:integration": "bun --no-env-file test/mcp.integration.ts",
     "sandbox:prepare-mcp": "bun --no-env-file src/sandbox/prepare-mcp.ts",
+    "sandbox:prepare-skills": "bun --no-env-file src/sandbox/prepare-skills.ts",
     "typecheck": "tsc",
     "external-calendar:check": "bun --no-env-file src/external-calendar-check.ts",
     "test:external-calendar": "bun --no-env-file test/external-calendar.test.ts && bun --no-env-file test/tsu-profile.test.ts",

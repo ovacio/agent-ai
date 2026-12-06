@@ -1,5 +1,5 @@
 // Доверенный шлюз внешних интеграций. Не является HTTP-прокси или LLM-шлюзом.
-import { requireApproval } from "../security.ts";
+import { requireApproval, SandboxFatalError } from "../security.ts";
 import { calendarEventId, parseCalendarUpdate, parseCalendarDraft, parseCalendarRange, type CalendarConnector } from "./calendar.ts";
 import { GoogleHttpError } from "./google-http.ts";
 import { parseDirectoryQuery, parseExternalRange, uuid, type ExternalCalendarConnector } from "./external-calendar.ts";
@@ -101,7 +101,10 @@ export class IntegrationGateway {
     this.#attempts.add(key);
     const id = crypto.randomUUID().replaceAll("-", "");
     try { return await this.#calendar!.createEvent(draft, id); }
-    catch { throw new Error("Создание события не подтверждено ответом Google. Исход может быть неизвестен; проверьте календарь перед новой попыткой. ID: " + id); }
+    catch (error) {
+      if (error instanceof SandboxFatalError) throw error;
+      throw new Error("Создание события не подтверждено ответом Google. Исход может быть неизвестен; проверьте календарь перед новой попыткой. ID: " + id);
+    }
   }
 
   async updateCalendarEvent(args: unknown) {
@@ -123,6 +126,7 @@ export class IntegrationGateway {
     catch (error) { throw this.mutationError(error); }
   }
   private mutationError(error: unknown) {
+    if (error instanceof SandboxFatalError) return error;
     if (error instanceof GoogleHttpError && error.status === 412) return new Error("Событие изменилось после просмотра. Операция не выполнена; прочитайте актуальные данные и подтвердите заново.");
     return new Error("Google не подтвердил изменение/удаление. Исход может быть неизвестен; проверьте календарь. Автоматический повтор запрещён.");
   }

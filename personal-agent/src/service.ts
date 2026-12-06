@@ -1,18 +1,19 @@
-import { timingSafeEqual } from "node:crypto";
+import { chmodSync, unlinkSync } from "node:fs";
 import { prepareAgentContext } from "./agent-context.ts";
 import { openTaskQueue } from "./task-queue.ts";
 import { createTaskWorker } from "./task-worker.ts";
-import { dataDirectory, serviceKey, servicePort } from "./runtime-paths.ts";
+import { dataDirectory, localSocketInfo, serviceSocket } from "./runtime-paths.ts";
 import { telegramSettings, runTelegram, type TelegramApi, type TelegramSettings } from "./interfaces/telegram.ts";
 import type { Tool } from "./tools/types.ts";
 import type { Reminders } from "./integrations/reminders.ts";
 import { createTelegramReminderDelivery } from "./interfaces/telegram-reminders.ts";
 
 export function startAgentService(options: {
-  directory: string; key: string; port: number; tools: Tool[]; systemPrompt: string;
+  directory: string; tools: Tool[]; systemPrompt: string;
   telegram?: TelegramSettings; telegramApi?: Pick<TelegramApi, "call">; ensureReady?: () => Promise<unknown>;
   reminders?: Reminders;
 }) {
+  const socket = serviceSocket(options.directory);
   const queue = openTaskQueue(options.directory);
   const instance = crypto.randomUUID();
   try { queue.acquireRuntime(instance); }
@@ -24,16 +25,13 @@ export function startAgentService(options: {
   try { worker.recover(); }
   catch (error) { queue.releaseRuntime(instance); queue.close(); throw error; }
 
-  const authenticated = (request: Request) => {
-    const supplied = Buffer.from(request.headers.get("authorization") || "");
-    const expected = Buffer.from("Bearer " + options.key);
-    return supplied.length === expected.length && timingSafeEqual(supplied, expected);
-  };
-  let server: ReturnType<typeof Bun.serve>;
+  let server: ReturnType<typeof Bun.serve> | undefined;
+  const oldMask = process.umask(0o177);
   try {
-    server = Bun.serve({ hostname: "127.0.0.1", port: options.port, maxRequestBodySize: 512 * 1024,
+    // Монопольная запись в очередь уже закреплена за этим процессом.
+    if (localSocketInfo(socket)) unlinkSync(socket);
+    server = Bun.serve({ unix: socket, maxRequestBodySize: 512 * 1024,
       async fetch(request) {
-        if (!authenticated(request)) return Response.json({ error: "Доступ запрещён." }, { status: 401 });
         const path = new URL(request.url).pathname;
         try {
           if (request.method === "GET") {
@@ -81,10 +79,14 @@ export function startAgentService(options: {
         }
       },
     });
+    chmodSync(socket, 0o600);
   } catch (error) {
+    void server?.stop(true);
     queue.releaseRuntime(instance);
     queue.close();
     throw error;
+  } finally {
+    process.umask(oldMask);
   }
 
   const reminderDelivery = options.telegram && options.reminders
@@ -112,18 +114,16 @@ export function startAgentService(options: {
       queue.close();
     }
   })();
-  return { url: String(server.url), stop: () => controller.abort(), done };
+  return { socket, stop: () => controller.abort(), done };
 }
 
 if (import.meta.main) {
   let context: Awaited<ReturnType<typeof prepareAgentContext>> | undefined;
   try {
-    // Ключ создаётся до сокета, оба клиента читают один локальный файл.
-    const key = serviceKey();
     const telegram = telegramSettings();
     context = await prepareAgentContext(console.log);
     const service = startAgentService({
-      directory: dataDirectory, key, port: servicePort(), tools: context.tools,
+      directory: dataDirectory, tools: context.tools,
       systemPrompt: context.systemPrompt, telegram, reminders: context.reminders,
     });
     console.log("Общий процесс агента готов. Telegram: " + (telegram ? "подключён" : "отключён"));
