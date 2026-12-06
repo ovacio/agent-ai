@@ -11,6 +11,7 @@ import { compactHistory, restoreSystemPrompt } from "./compact.ts";
 import { sandbox } from "./sandbox/index.ts";
 import { runCheckedTool, SandboxFatalError } from "./security.ts";
 import type { ArchivedTurn, Memory } from "./memory.ts";
+import { replaceSources } from "./tools/web.ts";
 
 const limitMessage = (tokensUsed: number) =>
   "Лимит токенов на этот чат исчерпан (" + tokensUsed + "). Напишите /reset.";
@@ -193,7 +194,7 @@ export const createAgent = (
 
       if (complete) {
         if (promptTokens > config.contextLimit) await compact();
-        return message.content || "";
+        return replaceSources(message.content || "");
       }
 
       let repeatedEdit = false;

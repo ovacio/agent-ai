@@ -16,4 +16,5 @@ export const config = {
   // При смене локальных весов/обработки задайте новую версию индекса.
   embeddingVersion: process.env.EMBEDDING_VERSION || "local-multilingual-minilm-faf4aa42-v1",
   embeddingModel: process.env.EMBEDDING_MODEL || "embeddings",
+  searXNG: process.env.SEARXNG_URL || "http://localhost:8888",
 };

@@ -9,6 +9,7 @@ node_modules/
 calendar.json
 github.json
 .local/
+searxng/settings.yml
 
 # Рабочая папка агента — личные файлы, заметки, результаты работы
 workspace/
