@@ -1,8 +1,9 @@
 // Только явная команда оператора. CLI агента ничего не устанавливает и не собирает.
 import { sandbox, runLima, VM } from "./index.ts";
 import { mcpBuildFiles, mcpImages, packTar, type McpImageName } from "./mcp-build-context.ts";
+import { prepareSkills } from "./prepare-skills.ts";
 
-await sandbox.assertReady();
+await prepareSkills();
 const targets: McpImageName[] = process.argv.includes("--test-fixtures") ? ["time", "everything", "probe"] : ["time", "everything"];
 for (const name of targets) {
   const files = mcpBuildFiles(name);

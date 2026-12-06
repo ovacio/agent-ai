@@ -2,11 +2,13 @@
 import errno
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
 
 ROOT = "/workspace"
+SKILLS_ROOT = "/skills"
 MAX_FILE = 1024 * 1024
 MAX_TEXT = 20000
 os.umask(0o077)
@@ -19,11 +21,11 @@ def text_arg(args, key, maximum=MAX_FILE):
     return value
 
 
-def parts(path):
-    if path == ROOT:
+def parts(path, root=ROOT):
+    if path == root:
         return []
-    if path.startswith(ROOT + "/"):
-        path = path[len(ROOT) + 1:]
+    if path.startswith(root + "/"):
+        path = path[len(root) + 1:]
     if path.startswith("/") or "\\" in path:
         raise ValueError("Нельзя выходить за пределы рабочей папки")
     result = []
@@ -35,11 +37,11 @@ def parts(path):
     return result
 
 
-def parent(path, create=False):
-    names = parts(path)
+def parent(path, create=False, root=ROOT):
+    names = parts(path, root)
     if not names:
         raise ValueError("Нужно указать файл")
-    fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for name in names[:-1]:
             if create:
@@ -56,8 +58,8 @@ def parent(path, create=False):
         raise
 
 
-def open_file(path, write=False, create=False):
-    directory, name = parent(path, create)
+def open_file(path, write=False, create=False, root=ROOT):
+    directory, name = parent(path, create, root)
     try:
         flags = os.O_RDWR if write else os.O_RDONLY
         if create:
@@ -105,10 +107,36 @@ def list_dir(path):
         os.close(fd)
 
 
+def read_skills(requested=None):
+    catalog = []
+    for folder in sorted(os.listdir(SKILLS_ROOT)):
+        if folder.startswith("."):
+            continue
+        try:
+            with open_file(folder + "/SKILL.md", root=SKILLS_ROOT) as file:
+                content = file.read()
+        except FileNotFoundError:
+            continue
+        name = re.search(r"name:\s*(.+)", content)
+        name = name[1].strip() if name else folder
+        if requested is None:
+            description = re.search(r"description:\s*(.+)", content)
+            catalog.append({"name": name, "description": description[1].strip() if description else ""})
+        elif requested == name:
+            return content
+    if requested is not None:
+        raise ValueError("Навык не найден: " + requested)
+    return json.dumps(catalog, ensure_ascii=False)
+
+
 def execute(request):
     op, args = request["operation"], request["args"]
     if not isinstance(args, dict):
         raise ValueError("Аргументы должны быть объектом")
+    if op == "list_skills":
+        return read_skills()
+    if op == "load_skill":
+        return read_skills(text_arg(args, "name"))
     if op == "run_command":
         command = text_arg(args, "command", 8000)
         # Никакого наследования ключей, proxy, SSH_AUTH_SOCK, PYTHONPATH и т. п.

@@ -101,8 +101,8 @@ export function openTaskQueue(directory: string) {
   const decide = db.transaction((id: string, accepted: boolean, source: "cli" | "telegram" | "system" = "cli") => {
     const changed = db.run(
       `UPDATE approvals SET decision=? WHERE id=? AND decision IS NULL AND expires_at>?
-       AND task_id IN (SELECT id FROM tasks WHERE status='waiting_approval')`,
-      [accepted ? 1 : 0, id, Date.now()],
+       AND task_id IN (SELECT id FROM tasks WHERE status='waiting_approval' AND (? != 'telegram' OR channel='telegram'))`,
+      [accepted ? 1 : 0, id, Date.now(), source],
     ).changes === 1;
     if (changed) {
       const approval = db.query<PendingApproval, [string]>("SELECT * FROM approvals WHERE id=?").get(id)!;
@@ -144,6 +144,11 @@ export function openTaskQueue(directory: string) {
       "SELECT * FROM approvals WHERE decision IS NULL AND expires_at>? ORDER BY rowid",
     ).all(Date.now()),
     approval: (id: string) => db.query<PendingApproval, [string]>("SELECT * FROM approvals WHERE id=?").get(id),
+    pendingTelegramApproval(id: string) {
+      return Boolean(db.query(`SELECT 1 FROM approvals JOIN tasks ON tasks.id=approvals.task_id
+        WHERE approvals.id=? AND decision IS NULL AND expires_at>? AND status='waiting_approval' AND channel='telegram'`)
+        .get(id, Date.now()));
+    },
     requestApproval(taskId: string, request: Approval, owner?: number) {
       return db.transaction(() => {
         const id = crypto.randomUUID();
@@ -151,7 +156,7 @@ export function openTaskQueue(directory: string) {
         db.run("INSERT INTO approvals(id,task_id,action,details,expires_at) VALUES(?,?,?,?,?)",
           [id, taskId, request.action, request.details, expires]);
         db.run("UPDATE tasks SET status='waiting_approval' WHERE id=?", [taskId]);
-        if (owner) outgoing("approval:" + id, owner,
+        if (owner && get(taskId)?.channel === "telegram") outgoing("approval:" + id, owner,
           formatApproval(request) + "\n\nРазрешить это действие?\nДействует 5 минут. Можно ответить здесь или в терминале.",
           { inline_keyboard: [[{ text: "Разрешить", callback_data: "yes:" + id }, { text: "Отклонить", callback_data: "no:" + id }]] });
         return id;

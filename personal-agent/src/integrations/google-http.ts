@@ -1,4 +1,5 @@
 import { record, googleReminder, type CalendarDraft, type CalendarRange, type CalendarChanges } from "./calendar.ts";
+import { verifyToolExecution } from "../security.ts";
 
 export const GOOGLE_CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.events.owned";
 export type GoogleCredentials = Readonly<{ clientId: string; clientSecret: string }>;
@@ -21,6 +22,7 @@ export class GoogleHttp {
   }
 
   async #json(url: URL, init: RequestInit, secrets: readonly string[] = []): Promise<Record<string, unknown>> {
+    await verifyToolExecution();
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.#timeoutMs);

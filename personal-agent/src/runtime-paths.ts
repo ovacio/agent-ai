@@ -1,5 +1,6 @@
-import { constants, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { constants, closeSync, lstatSync, mkdirSync, openSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { dirname, resolve, join } from "node:path";
 
 export const projectRoot = resolve(import.meta.dir, "..");
 export const dataDirectory = resolve(process.env.AGENT_DATA_DIR || join(projectRoot, ".agent-memory"));
@@ -22,21 +23,31 @@ export function privateFile(path: string) {
   }
 }
 
-export function serviceKey(directory = dataDirectory): string {
+export function serviceSocket(directory = dataDirectory): string {
   privateDirectory(directory);
-  const path = join(directory, "service.key");
-  if (!existsSync(path)) {
-    try { writeFileSync(path, crypto.randomUUID() + crypto.randomUUID(), { flag: "wx", mode: 0o600 }); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  const resolved = realpathSync(directory);
+  const uid = process.getuid!();
+  for (let parent = resolved; ; parent = dirname(parent)) {
+    const stat = lstatSync(parent);
+    if (!stat.isDirectory() || (stat.uid !== 0 && stat.uid !== uid) || ((stat.mode & 0o022) && !(stat.mode & 0o1000))) {
+      throw new Error("Путь к сокету агента должен быть защищён от записи посторонними пользователями.");
+    }
+    if (dirname(parent) === parent) break;
   }
-  privateFile(path);
-  const key = readFileSync(path, "utf8").trim();
-  if (!/^[a-f0-9-]{72}$/.test(key)) throw new Error("Некорректный service.key.");
-  return key;
+  // Длина адреса Unix-сокета ограничена ОС, поэтому путь к базе туда не входит.
+  const tmp = realpathSync("/tmp");
+  const temporary = lstatSync(tmp);
+  if (!temporary.isDirectory() || temporary.uid !== 0 || !(temporary.mode & 0o1000)) {
+    throw new Error("Для сокета агента нужен системный /tmp со sticky bit.");
+  }
+  const socketDirectory = join(tmp, "personal-agent-" + uid);
+  privateDirectory(socketDirectory);
+  const name = createHash("sha256").update(resolved).digest("base64url");
+  return join(socketDirectory, name + ".sock");
 }
 
-export function servicePort() {
-  const port = Number(process.env.AGENT_PORT || 4317);
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("AGENT_PORT должен быть числом от 1024 до 65535.");
-  return port;
+export function localSocketInfo(path: string) {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat && (!stat.isSocket() || stat.uid !== process.getuid!())) throw new Error("Небезопасный сокет общего процесса агента.");
+  return stat;
 }

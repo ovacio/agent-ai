@@ -1,12 +1,11 @@
 // Реальные очередь, HTTP-служба и ядро. Имитируются Telegram и LiteLLM.
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Database } from "bun:sqlite";
 import { PassThrough } from "node:stream";
 import { CliInput } from "../src/cli-input.ts";
-import { openTaskQueue } from "../src/task-queue.ts";
 import { acceptTelegramUpdate, type TelegramApi } from "../src/interfaces/telegram.ts";
 
 const directory = mkdtempSync(join(tmpdir(), "shared-agent-"));
@@ -31,11 +30,19 @@ const model = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
 } });
 process.env.GATEWAY_URL = String(model.url);
 process.env.GATEWAY_KEY = crypto.randomUUID();
+process.env.AGENT_DATA_DIR = directory;
+let portRequests = 0;
+const portListener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() {
+  portRequests++;
+  return Response.json({ directory });
+} });
+process.env.AGENT_PORT = String(portListener.port);
+const { createServiceClient } = await import("../src/service-client.ts");
 const { startAgentService } = await import("../src/service.ts");
+const { openTaskQueue } = await import("../src/task-queue.ts");
 const { openMemory } = await import("../src/memory.ts");
 const { config } = await import("../src/config.ts");
 const { requireApproval, SandboxFatalError } = await import("../src/security.ts");
-const key = crypto.randomUUID();
 const queue = openTaskQueue(directory);
 const owner = 123456789;
 const tools = [{
@@ -47,11 +54,11 @@ const tools = [{
   },
 }];
 let service = startAgentService({
-  directory, key, port: 0, tools, systemPrompt: "Общая память", ensureReady: async () => {},
+  directory, tools, systemPrompt: "Общая память", ensureReady: async () => {},
 });
-const api = async (path: string, body?: object, token: string = key) => {
-  const response = await fetch(service.url.replace(/\/$/, "") + path, {
-    method: body ? "POST" : "GET", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+const api = async (path: string, body?: object) => {
+  const response = await fetch("http://localhost" + path, {
+    unix: service.socket, method: body ? "POST" : "GET", headers: { "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined, proxy: false,
   });
   return { status: response.status, data: await response.json() };
@@ -65,7 +72,9 @@ async function until(test: () => boolean | Promise<boolean>) {
   throw new Error("Не дождались результата");
 }
 try {
-  assert.equal((await api("/tasks", undefined, "wrong")).status, 401);
+  assert.equal((await createServiceClient().health()).stopping, false);
+  assert.equal(statSync(service.socket).mode & 0o777, 0o600);
+  assert.equal(portRequests, 0, "CLI не отправляет запросов на прежний TCP-порт");
   acceptTelegramUpdate(queue, { update_id: 1, message: {
     from: { id: owner + 1 }, chat: { id: owner + 1, type: "private" }, text: "чужая задача",
   } }, owner);
@@ -121,14 +130,17 @@ try {
     id: "consent", from: { id: owner }, message: { chat: { id: owner, type: "private" } },
     data: "yes:" + approval.id,
   } }, owner);
+  assert.equal(queue.approval(approval.id)?.decision, null);
+  assert.equal(toolCalls, 0);
+  assert.equal((await api("/approvals/" + approval.id, { accepted: true })).status, 200);
   await until(() => queue.get(withTool.data.id)?.status === "completed");
-  assert.equal(toolCalls, 1, "Задача CLI подтверждена владельцем через Telegram");
+  assert.equal(toolCalls, 1, "Задача CLI требует локального подтверждения");
   assert.equal((await api("/approvals/" + approval.id, { accepted: true })).status, 409);
   askTool = false;
 
   service.stop();
   await service.done;
-  service = startAgentService({ directory, key, port: 0, tools, systemPrompt: "Актуальная инструкция", ensureReady: async () => {} });
+  service = startAgentService({ directory, tools, systemPrompt: "Актуальная инструкция", ensureReady: async () => {} });
   seenProject = false;
   const afterRestart = await api("/tasks", { id: crypto.randomUUID(), question: "Как называется проект?" });
   await until(() => queue.get(afterRestart.data.id)?.status === "completed");
@@ -144,7 +156,7 @@ try {
   memory.save(memory.state!, { id: recoveredId, messages: [{ role: "assistant", content: "Сохранённый ответ" }] });
   memory.close();
   const before = modelCalls;
-  service = startAgentService({ directory, key, port: 0, tools, systemPrompt: "test", ensureReady: async () => {} });
+  service = startAgentService({ directory, tools, systemPrompt: "test", ensureReady: async () => {} });
   assert.equal(queue.get(recoveredId)?.status, "completed");
   assert.equal(queue.get(recoveredId)?.result, "Сохранённый ответ");
   assert.equal(modelCalls, before);
@@ -154,7 +166,7 @@ try {
   const interruptedId = crypto.randomUUID();
   queue.enqueue({ id: interruptedId, channel: "telegram", question: "Незавершённое действие" });
   queue.claim();
-  service = startAgentService({ directory, key, port: 0, tools, systemPrompt: "test", ensureReady: async () => {} });
+  service = startAgentService({ directory, tools, systemPrompt: "test", ensureReady: async () => {} });
   assert.equal(queue.get(interruptedId)?.status, "interrupted");
   assert.equal(modelCalls, before, "Неизвестный результат не вызывает автоматический повтор");
 
@@ -176,11 +188,22 @@ try {
       return {} as T;
     },
   };
-  service = startAgentService({ directory, key, port: 0, tools, systemPrompt: "test", ensureReady: async () => {},
+  service = startAgentService({ directory, tools, systemPrompt: "test", ensureReady: async () => {},
     telegram: { owner, token: "test-token" }, telegramApi: fakeTelegram });
   await until(() => deliveries.some((body) => JSON.stringify(body).includes("Продолжаем проект")));
   assert.ok(deliveries.every((body) => (body as { chat_id: number }).chat_id === owner));
   assert.equal(queue.state("telegram.offset:test-token"), "11");
+  askTool = true;
+  const localTask = await api("/tasks", { id: crypto.randomUUID(), question: "Проверь старое подтверждение" });
+  await until(() => queue.pendingApprovals().length === 1);
+  const localApproval = queue.pendingApprovals()[0];
+  queue.outgoing("approval:" + localApproval.id, owner, "старые аргументы CLI");
+  queue.outgoing("test:delivery", owner, "проверка очереди Telegram");
+  await until(() => deliveries.some((body) => JSON.stringify(body).includes("проверка очереди Telegram")));
+  assert.ok(deliveries.every((body) => !JSON.stringify(body).includes("старые аргументы CLI")));
+  assert.equal((await api("/approvals/" + localApproval.id, { accepted: false })).status, 200);
+  await until(() => queue.get(localTask.data.id)?.status === "completed");
+  askTool = false;
   console.log("✓ Long polling и очередь исходящих ответов доставляют результат только владельцу");
 
   // Повторная постановка того же ID идемпотентна, иной текст с тем же ID отклонён.
@@ -192,7 +215,7 @@ try {
   service.stop();
   await service.done;
   const beforeFailure = modelCalls;
-  service = startAgentService({ directory, key, port: 0, tools, systemPrompt: "test",
+  service = startAgentService({ directory, tools, systemPrompt: "test",
     ensureReady: async () => { throw new SandboxFatalError("ВМ остановлена"); } });
   const failed = await api("/tasks", { id: crypto.randomUUID(), question: "Проверка отказа" });
   await until(() => queue.get(failed.data.id)?.status === "failed");
@@ -204,5 +227,6 @@ try {
   service.stop();
   await service.done;
   queue.close();
+  await portListener.stop(true);
   await model.stop(true);
 }

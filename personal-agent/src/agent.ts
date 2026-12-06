@@ -9,7 +9,7 @@ import { type Tool } from "./tools/types.ts";
 import { config } from "./config.ts";
 import { compactHistory, restoreSystemPrompt } from "./compact.ts";
 import { sandbox } from "./sandbox/index.ts";
-import { SandboxFatalError } from "./security.ts";
+import { runCheckedTool, SandboxFatalError } from "./security.ts";
 import type { ArchivedTurn, Memory } from "./memory.ts";
 
 const limitMessage = (tokensUsed: number) =>
@@ -63,10 +63,20 @@ export const createAgent = (
   let busy = false;
   let stopped: SandboxFatalError | undefined;
 
-  const verifySandbox = async () => {
+  let checkingExecution: Promise<unknown> | undefined;
+  const verifyExecution = async () => {
     if (stopped) throw stopped;
     try {
-      await ensureExecutionReady();
+      await (checkingExecution ??= ensureExecutionReady().finally(() => { checkingExecution = undefined; }));
+    } catch (error) {
+      if (error instanceof SandboxFatalError) stopped = error;
+      throw error;
+    }
+  };
+
+  const verifySandbox = async () => {
+    await verifyExecution();
+    try {
       // Каждое MCP-соединение проверяется один раз, включая pinned image ID.
       for (const check of new Set(tools.map((tool) => tool.ensureReady).filter(Boolean))) await check!();
     } catch (error) {
@@ -201,7 +211,7 @@ export const createAgent = (
         try {
           result = repeatedEdit
             ? "Ошибка: остановлен повтор неудачной замены с теми же аргументами."
-            : await runTool(tools, call.function.name, call.function.arguments);
+            : await runCheckedTool(verifyExecution, () => runTool(tools, call.function.name, call.function.arguments));
         } catch (error) {
           if (error instanceof SandboxFatalError) stopped = error;
           throw error;

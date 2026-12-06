@@ -1,6 +1,6 @@
 // Контракт ядра проверяется с HTTP-имитатором, а изоляция — отдельными тестами.
 import assert from "node:assert/strict";
-import { SandboxFatalError } from "../src/security.ts";
+import { requireApproval, SandboxFatalError, setApprovalHandler } from "../src/security.ts";
 import type { Tool } from "../src/tools/types.ts";
 
 let requests = 0;
@@ -18,6 +18,10 @@ const server = Bun.serve({
       return Response.json({ choices: [{ message: { role: "assistant", content: null,
         tool_calls: [call("repeat-" + requests, "edit_file", '{"path":"note.md","old_text":"- ","new_text":"- дело"}')] } }],
         usage: { total_tokens: 15 } });
+    }
+    if (mode === "checked-batch") {
+      return Response.json({ choices: [{ message: { role: "assistant", content: null,
+        tool_calls: [call("first", "first"), call("second", "second")] } }], usage: { total_tokens: 15 } });
     }
     const message = body.messages.at(-1).role === "user"
       ? { role: "assistant", content: null, tool_calls: mode === "fatal"
@@ -42,7 +46,7 @@ try {
   const agent = createAgent(tools, "test", () => {}, ready);
   assert.equal(await agent.ask("тест"), "Готово");
   assert.equal(requests, 2);
-  assert.equal(readyChecks, 2);
+  assert.equal(readyChecks, 6, "Готовность проверяется перед запросами модели и каждым вызовом пакета");
   const results = agent.getHistory().filter((m) => m.role === "tool");
   assert.deepEqual(results.map((m) => m.tool_call_id), ["1", "2", "3", "4"]);
   assert.equal(results[0].content, "тест");
@@ -65,12 +69,33 @@ try {
   });
   const beforeLoss = requests;
   await assert.rejects(lostBetweenSteps.ask("тест"), SandboxFatalError);
-  assert.equal(requests, beforeLoss + 1, "Перед повторным запросом модели готовность ВМ проверяется заново");
+  assert.equal(requests, beforeLoss + 1, "При сбое после ответа модели инструмент не запускается");
   const beforeMissingImage = requests;
   const missingImage = createAgent([{ ...tools[0], ensureReady: async () => { throw new SandboxFatalError("Нет закреплённого образа MCP"); } }], "test", () => {}, ready);
   await assert.rejects(missingImage.ask("MCP"), SandboxFatalError);
   await assert.rejects(missingImage.compact(), SandboxFatalError);
   assert.equal(requests, beforeMissingImage, "Без образа MCP запрещены диалог и compaction");
+
+  mode = "checked-batch";
+  let running = true;
+  const checkRunning = async () => { if (!running) throw new SandboxFatalError("ВМ остановлена"); };
+  let effects = 0;
+  const second = makeTool("second", async () => { effects++; return "n/a"; });
+  const batch = createAgent([makeTool("first", async () => { running = false; return "готово"; }), second], "test", () => {}, checkRunning);
+  await assert.rejects(batch.ask("Пакет инструментов"), SandboxFatalError);
+  assert.equal(effects, 0, "Потеря ВМ между инструментами блокирует следующий вызов");
+
+  running = true;
+  setApprovalHandler(async () => { running = false; return true; });
+  try {
+    const approved = createAgent([makeTool("first", async () => {
+      await requireApproval("Изменить календарь", {});
+      effects++;
+      return "n/a";
+    }), second], "test", () => {}, checkRunning);
+    await assert.rejects(approved.ask("Изменить календарь"), SandboxFatalError);
+    assert.equal(effects, 0, "Положительное решение после потери ВМ не разрешает изменение");
+  } finally { setApprovalHandler(async () => false); }
   mode = "repeat-edit";
   let edits = 0;
   const looping = createAgent([makeTool("edit_file", async () => {

@@ -130,8 +130,7 @@ const fakeTelegram: Pick<TelegramApi, "call"> = { async call<T>(method: string, 
   }
   return {} as T;
 } };
-const key = crypto.randomUUID();
-let service = startAgentService({ directory, key, port: 0, tools: [], systemPrompt: "test", reminders: store,
+let service = startAgentService({ directory, tools: [], systemPrompt: "test", reminders: store,
   telegram: { owner, token: "mock-token" }, telegramApi: fakeTelegram, ensureReady: async () => {} });
 async function until(test: () => boolean | Promise<boolean>) {
   const end = Date.now() + 7000;
@@ -139,7 +138,7 @@ async function until(test: () => boolean | Promise<boolean>) {
   throw new Error("Не дождались доставки/подтверждения");
 }
 const api = async (path: string) => {
-  const response = await fetch(service.url.replace(/\/$/, "") + path, { headers: { Authorization: "Bearer " + key }, proxy: false });
+  const response = await fetch("http://localhost" + path, { unix: service.socket, proxy: false });
   assert.equal(response.status, 200); return response.json();
 };
 try {
@@ -150,13 +149,13 @@ try {
   assert.equal(store.list().reminders.find((row) => row.id === scheduled.id)!.deliveryStatus, "queued");
   service.stop(); await service.done;
   offline = false;
-  service = startAgentService({ directory, key, port: 0, tools: [], systemPrompt: "test", reminders: store,
+  service = startAgentService({ directory, tools: [], systemPrompt: "test", reminders: store,
     telegram: { owner, token: "mock-token" }, telegramApi: fakeTelegram, ensureReady: async () => {} });
   await until(() => messages.some((message) => message.text.includes("Сработало без CLI и LLM")));
   assert.equal(store.list().reminders.find((row) => row.id === scheduled.id)!.status, "delivered");
   assert.equal(modelCalls, 0);
 
-  const task = queue.enqueue({ id: crypto.randomUUID(), channel: "cli", question: "Перенести событие" });
+  const task = queue.enqueue({ id: crypto.randomUUID(), channel: "telegram", question: "Перенести событие" });
   queue.claim();
   const cursor = (await api("/approval-events")).cursor;
   const approvalId = queue.requestApproval(task.id, request, owner);

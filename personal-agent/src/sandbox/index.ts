@@ -6,12 +6,14 @@ import type { BrokerGrant } from "../integrations/gateway.ts";
 
 export const VM = "agent-sandbox";
 export const IMAGE = "python:3.13-alpine";
+export const SKILLS_IMAGE = "personal-agent-skills:local";
 export const WORKSPACE = "/srv/agent-workspace";
 const worker = readFileSync(new URL("./worker.py", import.meta.url), "utf8");
 const mcpWorker = readFileSync(new URL("./mcp-worker.py", import.meta.url), "utf8");
 export type WorkspaceAccess = "none" | "read-only" | "read-write";
 export type McpRequest = { command: readonly string[]; allowedTools: readonly string[]; action: "list" | "call"; tool?: string; arguments?: object };
 export const limits = Object.freeze({ memory: "128m", cpus: "0.5", pids: 32, seconds: 30, output: 65536, file: 16 * 1024 * 1024 });
+const skillOutputLimit = 6 * 1024 * 1024 + 128; // До 1 МиБ текста с JSON-экранированием.
 
 export type SpawnLima = (args: string[], options: SpawnOptionsWithoutStdio & { stdio: ["pipe", "pipe", "pipe"] }) => ChildProcessWithoutNullStreams;
 
@@ -175,9 +177,9 @@ export class Sandbox {
     throw this.failure;
   }
 
-  private async checked(args: string[]) {
+  private async checked(args: string[], error = "Песочница недоступна или проверка защиты не пройдена. Исполнение остановлено.") {
     const result = await this.transport(args);
-    if (result.code || result.timedOut || result.overflow) this.halt("Песочница недоступна или проверка защиты не пройдена. Исполнение остановлено.");
+    if (result.code || result.timedOut || result.overflow) this.halt(error);
     return result.stdout;
   }
 
@@ -195,7 +197,8 @@ export class Sandbox {
       }
       const workspace = await this.checked(vmArgs("sh", "-c", 'test ! -L /srv/agent-workspace && stat -c "%u:%g:%a:%F" /srv/agent-workspace'));
       if (workspace.trim() !== "10001:10001:700:directory") this.halt("Рабочая папка ВМ имеет небезопасные права.");
-      const image = JSON.parse(await this.checked(dockerArgs("image", "inspect", imageReference)));
+      const image = JSON.parse(await this.checked(dockerArgs("image", "inspect", imageReference),
+        imageReference === SKILLS_IMAGE ? "Образ навыков недоступен. Выполните bun run sandbox:prepare-skills." : undefined));
       if (image.length !== 1 || !/^sha256:[a-f0-9]{64}$/.test(image[0]?.Id) || image[0]?.Config?.Volumes && Object.keys(image[0].Config.Volumes).length) {
         this.halt("Образ песочницы отсутствует или содержит дополнительные тома.");
       }
@@ -208,11 +211,15 @@ export class Sandbox {
 
   async execute(operation: string, args: object, seconds: number = limits.seconds): Promise<string> {
     if (this.failure) throw this.failure;
-    if (!["read_file", "write_file", "edit_file", "list_dir", "run_command"].includes(operation)) throw new Error("Инструмент запрещён");
+    const skill = operation === "list_skills" || operation === "load_skill";
+    if (!skill && !["read_file", "write_file", "edit_file", "list_dir", "run_command"].includes(operation)) throw new Error("Инструмент запрещён");
     if (!Number.isInteger(seconds) || seconds < 1 || seconds > limits.seconds) throw new Error("Некорректный лимит времени");
     const input = JSON.stringify({ operation, args });
     if (Buffer.byteLength(input) > 2 * 1024 * 1024) throw new Error("Слишком большой запрос");
-    const result = await this.runContainer(IMAGE, input, seconds, "files", "read-write");
+    const result = await this.runContainer(skill ? SKILLS_IMAGE : IMAGE, input, seconds, {
+      adapter: "files", workspace: skill ? "none" : "read-write",
+      output: operation === "load_skill" ? skillOutputLimit : limits.output,
+    });
     if (operation === "run_command") return (result.stdout + result.stderr).trim() + "\nКод завершения: " + result.code;
     const response = this.parseResponse(result);
     if (typeof response !== "string") this.halt("Некорректный ответ адаптера песочницы.");
@@ -229,7 +236,7 @@ export class Sandbox {
       if (!broker || request.action !== "call") throw new Error("Брокер запрещён");
       return broker.exchange(value, signal);
     };
-    return this.parseResponse(await this.runContainer(image, input, limits.seconds, "mcp", workspace, exchange));
+    return this.parseResponse(await this.runContainer(image, input, limits.seconds, { adapter: "mcp", workspace, exchange }));
   }
 
   private parseResponse(result: Result): unknown {
@@ -242,7 +249,8 @@ export class Sandbox {
     return response.result;
   }
 
-  private async runContainer(imageReference: string, input: string, seconds: number, adapter: "files" | "mcp", workspace: WorkspaceAccess, exchange?: Exchange): Promise<Result> {
+  private async runContainer(imageReference: string, input: string, seconds: number,
+    options: { adapter: "files" | "mcp"; workspace: WorkspaceAccess; exchange?: Exchange; output?: number }): Promise<Result> {
     if (this.failure) throw this.failure;
     if (this.busy) this.halt("Параллельное исполнение в одной песочнице запрещено.");
     this.busy = true;
@@ -251,7 +259,8 @@ export class Sandbox {
     try {
       const image = await this.assertReady(imageReference);
       started = true;
-      const result = await this.transport(vmArgs("sh", "-c", watchdog, "watchdog", name, String(seconds), ...containerArgs(name, image, seconds, { adapter, workspace })), input, (seconds + 10) * 1000, limits.output, exchange);
+      const result = await this.transport(vmArgs("sh", "-c", watchdog, "watchdog", name, String(seconds), ...containerArgs(name, image, seconds, options)),
+        input, (seconds + 10) * 1000, options.output ?? limits.output, options.exchange);
       if (result.timedOut || result.overflow || result.code >= 124) {
         this.halt("Исполнение остановлено: превышен лимит ресурсов/времени/вывода или контейнер недоступен (код " + result.code + ").");
       }

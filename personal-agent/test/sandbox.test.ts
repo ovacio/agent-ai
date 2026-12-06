@@ -1,11 +1,12 @@
 // Политики и остановка при отказах. Настоящие границы ядра Linux проверяет integration.
 import assert from "node:assert/strict";
-import { Sandbox, containerArgs, validateInstance, limits, sandbox, type Result, type Transport } from "../src/sandbox/index.ts";
+import { Sandbox, SKILLS_IMAGE, containerArgs, validateInstance, limits, sandbox, type Result, type Transport } from "../src/sandbox/index.ts";
 import { SandboxFatalError, setApprovalHandler } from "../src/security.ts";
 import { runCommandTool, openTool } from "../src/tools/shell.ts";
 import { writeFileTool, editFileTool } from "../src/tools/files.ts";
 import { connectAllMcp, connectServer } from "../src/tools/mcp.ts";
 import { safePath } from "../src/tools/types.ts";
+import { findSkills, loadSkillTool } from "../src/tools/skills.ts";
 
 const instance = () => ({ name: "agent-sandbox", hostname: "lima-agent-sandbox", status: "Running", vmType: "vz",
   config: { ssh: { forwardAgent: false, forwardX11: false }, propagateProxyEnv: false, portForwards: [{ ignore: true }] } });
@@ -63,6 +64,26 @@ assert.ok(run.args.includes("--start=false") && run.args.includes("--preserve-en
 assert.ok(run.args.some((s) => s.includes("timeout --signal=TERM")), "Watchdog выполняется снаружи контейнера");
 assert.deepEqual(JSON.parse(run.input!), { operation: "read_file", args: { path: "hello" } });
 assert.ok(normal.calls.at(-1)!.args.includes("rm"));
+
+const skill = { name: "sandbox-skill", description: "Данные из образа" };
+const skillList = fake({ failure: ok(JSON.stringify({ result: JSON.stringify([skill]) })) });
+const skillText = fake({ failure: ok(JSON.stringify({ result: "Инструкция из образа" })) });
+const execute = sandbox.execute;
+try {
+  sandbox.execute = skillList.box.execute.bind(skillList.box);
+  assert.deepEqual(await findSkills(), [skill]);
+  sandbox.execute = skillText.box.execute.bind(skillText.box);
+  assert.equal(await loadSkillTool.run({ name: skill.name, path: ".env" }), "Инструкция из образа");
+} finally { sandbox.execute = execute; }
+for (const [fixture, operation, input] of [
+  [skillList, "list_skills", {}], [skillText, "load_skill", { name: skill.name }],
+] as const) {
+  assert.ok(fixture.calls.some(({ args }) => args.includes("inspect") && args.includes(SKILLS_IMAGE)));
+  const skillRun = fixture.calls.find(({ args }) => args.includes("run"))!;
+  assert.deepEqual(JSON.parse(skillRun.input!), { operation, args: input });
+  assert.ok(skillRun.args.includes("--read-only") && skillRun.args.includes("--network=none"));
+  assert.ok(skillRun.args.includes(image) && !skillRun.args.includes("--mount"));
+}
 
 for (const failure of [
   { ...ok(), code: 125 }, { ...ok(), code: 137 }, { ...ok(), code: 152 }, { ...ok(), code: 153 },

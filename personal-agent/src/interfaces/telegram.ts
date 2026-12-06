@@ -138,6 +138,10 @@ export async function runTelegram(
       if (!outgoing) { await Bun.sleep(200); continue; }
       if (outgoing.chat_id !== settings.owner) { queue.delivered(outgoing.id); continue; }
       try {
+        if (outgoing.unique_key.startsWith("approval:")) {
+          const approval = /^approval:([a-f0-9-]{36}):\d+$/.exec(outgoing.unique_key);
+          if (!approval || !queue.pendingTelegramApproval(approval[1])) { queue.delivered(outgoing.id); continue; }
+        }
         if (delivery && !delivery.shouldSend(outgoing)) { queue.delivered(outgoing.id); continue; }
         await api.call("sendMessage", { chat_id: settings.owner, ...JSON.parse(outgoing.payload) }, signal);
         delivery?.delivered(outgoing);

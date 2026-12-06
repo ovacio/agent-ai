@@ -143,17 +143,15 @@ try {
     if (line === undefined) break;
     const text = line.trim();
 
-    if (!input.literalMessage && text === "/skills") {
-      const skills = await findSkills();
-      const skillsNames = skills.map((skill) => skill.name);
-      console.log(orange(skillsNames.join("\n")) || gray("Навыков нет"));
-      continue;
-    }
-
     if (!input.literalMessage && text === "/exit") break;
 
     if (text !== "") {
       try {
+        if (!input.literalMessage && text === "/skills") {
+          const names = (await findSkills()).map(({ name }) => name);
+          console.log(names.length ? orange(names.join("\n")) : gray("Навыков нет"));
+          continue;
+        }
         if (!input.literalMessage && text === "/reminders") {
           const result = reminders.list();
           for (const reminder of result.reminders) {
